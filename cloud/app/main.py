@@ -12,6 +12,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import auth, consent
+from . import devices as device_reg
 from .config import settings
 from .db import get_db, init_db
 from .hub import hub
@@ -58,7 +59,7 @@ def _phone_route(path: str) -> bool:
         return False
     if path.startswith("/v1/devices/") and path.rstrip("/").endswith("/push-token"):
         return True
-    if path.startswith("/v1/devices/"):
+    if path.rstrip("/") == "/v1/devices" or path.startswith("/v1/devices/"):
         return False
     return path.startswith("/v1/")
 
@@ -116,6 +117,12 @@ class ConsentIn(BaseModel):
     key: str
     kind: str
     decision: str
+
+
+class DeviceIn(BaseModel):
+    key: str = ""
+    id: str = ""
+    name: str = ""
 
 
 class PlaceIn(BaseModel):
@@ -294,7 +301,10 @@ def ack_alert(alert_id: str, db: Session = Depends(get_db)):
 
 @app.post("/v1/rides/{ride_id}/sos")
 def sos(ride_id: str, body: SosIn, db: Session = Depends(get_db)):
-    ride, row, names = raise_sos(db, ride_id, body.passenger, body.latitude, body.longitude)
+    try:
+        ride, row, names = raise_sos(db, ride_id, body.passenger, body.latitude, body.longitude)
+    except LookupError as exc:
+        raise HTTPException(404, str(exc)) from exc
     pushed = push.notify(db, ride.id, row)
     db.commit()
     event = {"type": "sos", "alert": alert_public(row), "ride": ride_public(ride), "notified": names}
@@ -462,8 +472,8 @@ def add_place(ride_id: str, body: PlaceIn, db: Session = Depends(get_db)):
 
 @app.get("/v1/devices/{device_id}/places")
 def device_places(device_id: str, key: str = "", db: Session = Depends(get_db)):
-    _check_device_key(key)
-    ride = ride_for_device(db, device_id)
+    _check_device_key(key, device_id, db)
+    ride = _ride_or_404(db, device_id)
     rows = db.scalars(select(Place).where(Place.ride_id == ride.id)).all()
     return {"places": [_place_public(row) for row in rows]}
 
@@ -516,8 +526,42 @@ def notices(ride_id: str, db: Session = Depends(get_db)):
     }
 
 
-def _check_device_key(key: str) -> None:
-    auth.check_device_key(key)
+def _check_device_key(key: str, device_id: str = "", db: Session | None = None) -> None:
+    device_reg.verify_key(db, device_id, key)
+
+
+def _ride_or_404(db: Session, device_id: str) -> Ride:
+    ride = ride_for_device(db, device_id)
+    if ride is None:
+        raise HTTPException(404, "device not registered")
+    return ride
+
+
+@app.post("/v1/devices")
+def register_device(body: DeviceIn, db: Session = Depends(get_db)):
+    device, ride, media_key = device_reg.provision(
+        db, operator_key=body.key, device_id=body.id, name=body.name
+    )
+    db.commit()
+    return {
+        "deviceId": device.id,
+        "rideId": ride.id,
+        "name": device.name,
+        "mediaKey": media_key,
+        "shareLink": ride.share_link,
+    }
+
+
+@app.get("/v1/devices/{device_id}/binding")
+def device_binding(device_id: str, key: str = "", db: Session = Depends(get_db)):
+    _check_device_key(key, device_id, db)
+    device = device_reg.get_device(db, device_id)
+    ride = ride_for_device(db, device_id)
+    if device is None and ride is None:
+        raise HTTPException(404, "device not registered")
+    if device is None:
+        return {"deviceId": device_id, "rideId": ride.id, "name": "", "status": "active", "shareLink": ride.share_link}
+    return device_reg.public_binding(device, ride)
 
 
 def _video_tracks(track: str | None) -> list[str]:
@@ -740,10 +784,8 @@ def video_preview(ride_id: str, track: str = "driver", db: Session = Depends(get
 
 @app.post("/v1/devices/{device_id}/media-token")
 def media_token(device_id: str, body: MediaTokenIn, db: Session = Depends(get_db)):
-    _check_device_key(body.key)
-    ride = ride_for_device(db, device_id)
-    if ride.device_id and ride.device_id != device_id:
-        ride = db.scalars(select(Ride).where(Ride.device_id == device_id)).first() or ride
+    _check_device_key(body.key, device_id, db)
+    ride = _ride_or_404(db, device_id)
     touch_publisher(ride)
     db.commit()
     watching = consent.live(ride.id, "watch") is not None and sharing_on(db, ride.id)
@@ -784,12 +826,12 @@ def _request_public(row: dict | None) -> dict | None:
 
 @app.post("/v1/devices/{device_id}/consent")
 def cabin_consent(device_id: str, body: ConsentIn, db: Session = Depends(get_db)):
-    _check_device_key(body.key)
+    _check_device_key(body.key, device_id, db)
     kind = (body.kind or "").strip().lower()
     decision = (body.decision or "").strip().lower()
     if kind not in {"watch", "talk"} or decision not in {"accept", "deny"}:
         raise HTTPException(400, "kind must be watch or talk and decision must be accept or deny")
-    ride = ride_for_device(db, device_id)
+    ride = _ride_or_404(db, device_id)
     if decision == "accept":
         row = consent.accept(ride.id, kind)
     else:
@@ -817,7 +859,7 @@ def cabin_consent(device_id: str, body: ConsentIn, db: Session = Depends(get_db)
 def video_frame(device_id: str, body: VideoFrameIn, db: Session = Depends(get_db)):
     import base64
 
-    _check_device_key(body.key)
+    _check_device_key(body.key, device_id, db)
     track = (body.track or "driver").strip().lower()
     if track not in {"driver", "cabin"}:
         raise HTTPException(400, "track must be driver or cabin")
@@ -827,7 +869,7 @@ def video_frame(device_id: str, body: VideoFrameIn, db: Session = Depends(get_db
         raise HTTPException(400, "invalid image") from exc
     if len(raw) < 32 or len(raw) > 400_000:
         raise HTTPException(400, "image size not allowed")
-    ride = ride_for_device(db, device_id)
+    ride = _ride_or_404(db, device_id)
     touch_publisher(ride)
     channel = clips.channel_name(track)
     live = clips.save_live(db, ride, channel, raw, body.at)
@@ -841,7 +883,7 @@ def video_live(device_id: str, body: VideoLiveIn, db: Session = Depends(get_db))
     """Local-mode fallback only: one JPEG plus a PCM chunk. Live watch uses LiveKit."""
     import base64
 
-    _check_device_key(body.key)
+    _check_device_key(body.key, device_id, db)
     try:
         raw = base64.b64decode(body.image_b64, validate=False)
         audio = base64.b64decode(body.audio_b64, validate=False) if body.audio_b64 else b""
@@ -851,7 +893,7 @@ def video_live(device_id: str, body: VideoLiveIn, db: Session = Depends(get_db))
         raise HTTPException(400, "image size not allowed")
     if len(audio) > 200_000:
         raise HTTPException(400, "audio size not allowed")
-    ride = ride_for_device(db, device_id)
+    ride = _ride_or_404(db, device_id)
     touch_publisher(ride)
     db.commit()
     preview.put_stream(ride.id, raw, audio, body.samples, body.rate, body.width, body.height)
@@ -918,7 +960,7 @@ def live_frame_image(ride_id: str, channel: str = "dms", db: Session = Depends(g
 def upload_clip(device_id: str, body: ClipIn, db: Session = Depends(get_db)):
     import base64
 
-    _check_device_key(body.key)
+    _check_device_key(body.key, device_id, db)
     channel = clips.channel_name(body.channel)
     if not channel:
         raise HTTPException(400, "channel must be dms or cms")
@@ -943,7 +985,7 @@ def upload_clip(device_id: str, body: ClipIn, db: Session = Depends(get_db)):
             raise HTTPException(400, "video size not allowed")
     if not decoded and not video:
         raise HTTPException(400, "send a video or 1 to 24 frames")
-    ride = ride_for_device(db, device_id)
+    ride = _ride_or_404(db, device_id)
     try:
         row = clips.save_clip(db, ride, channel, decoded, body.alert_id, video, body.start_at, body.end_at)
     except ValueError as exc:
@@ -956,14 +998,14 @@ def upload_clip(device_id: str, body: ClipIn, db: Session = Depends(get_db)):
 def upload_guardian_recording(device_id: str, rec_id: str, body: RecordingUploadIn, db: Session = Depends(get_db)):
     import base64
 
-    _check_device_key(body.key)
+    _check_device_key(body.key, device_id, db)
     try:
         video = base64.b64decode(body.video_b64, validate=False)
     except Exception as exc:
         raise HTTPException(400, "invalid video") from exc
     if len(video) < 32 or len(video) > 32_000_000:
         raise HTTPException(400, "video size not allowed")
-    ride = ride_for_device(db, device_id)
+    ride = _ride_or_404(db, device_id)
     try:
         row = guardian_media.save_recording_video(db, ride, rec_id, video)
     except LookupError as exc:

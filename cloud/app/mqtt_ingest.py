@@ -72,22 +72,34 @@ class Ingest:
             with SessionLocal() as db:
                 if topic.endswith("/trips"):
                     ride = apply_trips(db, topic, body)
+                    if ride is None:
+                        log.warning("dropped trips from unregistered device on %s", topic)
+                        return
                     db.commit()
                     hub.publish(ride.id, {"type": "status", "ride": ride_public(ride, db)})
                     return
                 if topic.endswith("/status"):
                     ride = apply_status(db, topic, body)
+                    if ride is None:
+                        log.warning("dropped status from unregistered device on %s", topic)
+                        return
                     db.commit()
                     hub.publish(ride.id, {"type": "status", "ride": ride_public(ride, db)})
                     return
                 if topic.endswith("/analysis"):
                     ride, channel, side = apply_analysis(db, topic, body)
+                    if ride is None:
+                        log.warning("dropped analysis from unregistered device on %s", topic)
+                        return
                     db.commit()
                     hub.publish(ride.id, {"type": "analysis", "channel": channel, "analysis": side})
                     return
                 if "/alert" in topic:
-                    device_id = str(body.get("device_id") or settings.default_device_id)
+                    device_id = str(body.get("device_id") or "")
                     ride = ride_for_device(db, device_id)
+                    if ride is None:
+                        log.warning("dropped alert from unregistered device %s", device_id or topic)
+                        return
                     row = alert_row(db, ride, body, origin="vehicle")
                     if row is not None:
                         push.notify(db, ride.id, row)

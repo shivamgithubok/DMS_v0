@@ -242,6 +242,24 @@ class TripHistory(threading.Thread):
         self._closed = False
         self._started_at = 0
         self.bus.subscribe(self._on_alert)
+        self._check_binding()
+
+    def _check_binding(self) -> None:
+        """When the API is up, this board's ride_id must be the registered pair."""
+        if not self._api or not self.device_id:
+            return
+        ride_id = str(self.store.ride_id or "")
+        url = f"{self._api}/v1/devices/{self.device_id}/binding?key={self._device_key}"
+        try:
+            body = get_json(url, 2.0)
+        except Exception:
+            log.warning("could not confirm device registration at %s; publishing anyway", self._api)
+            return
+        bound = str((body or {}).get("rideId") or "")
+        if bound and bound != ride_id:
+            raise ValueError(
+                f"history.ride_id {ride_id!r} does not match registered ride {bound!r} for {self.device_id}"
+            )
 
     def stop(self) -> None:
         self._halt.set()

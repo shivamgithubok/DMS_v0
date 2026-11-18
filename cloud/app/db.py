@@ -152,6 +152,10 @@ def seed(db: Session) -> None:
                 started_at=int(time.time() * 1000),
             )
         )
+        db.flush()
+    from .devices import ensure_seed_device
+
+    ensure_seed_device(db)
     if not settings.seed_demo:
         return
     existing = db.scalars(select(Guardian).where(Guardian.ride_id == ride_id)).all()

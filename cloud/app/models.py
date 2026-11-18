@@ -14,6 +14,19 @@ class Base(DeclarativeBase):
     pass
 
 
+class Device(Base):
+    """One Jetson. MQTT and the media key belong here, not to a cloned repo."""
+
+    __tablename__ = "devices"
+
+    id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    ride_id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    media_key_hash: Mapped[str] = mapped_column(String(64), default="")
+    status: Mapped[str] = mapped_column(String(16), default="active")
+    last_seen_at: Mapped[int] = mapped_column(BigInteger, default=0)
+
+
 class Ride(Base):
     __tablename__ = "rides"
 

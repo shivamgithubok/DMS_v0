@@ -9,19 +9,21 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .mapping import audience_for, is_auto_sos, kind_for, seats_from_cms, severity_for, title_for
+from .devices import ride_for_registered_device, touch_device
 from .models import Alert, Guardian, MediaClip, Notice, Ride, Trip, TripPoint, utcnow
 
 
-def ride_for_device(db: Session, device_id: str) -> Ride:
-    ride = db.scalars(select(Ride).where(Ride.device_id == device_id)).first()
+def ride_for_device(db: Session, device_id: str) -> Ride | None:
+    """Resolve a registered board. An unknown id is not attached to ride-1842."""
+    ident = str(device_id or "").strip()
+    if not ident:
+        return None
+    ride = ride_for_registered_device(db, ident)
     if ride is None:
-        ride = db.get(Ride, settings.default_ride_id)
-    if ride is None:
-        ride = Ride(id=settings.default_ride_id, device_id=device_id or settings.default_device_id)
-        db.add(ride)
-        db.flush()
-    if device_id and not ride.device_id:
-        ride.device_id = device_id
+        return None
+    if ident and not ride.device_id:
+        ride.device_id = ident
+    touch_device(db, ident)
     return ride
 
 
@@ -90,9 +92,11 @@ def alert_row(db: Session, ride: Ride, body: dict, origin: str = "vehicle") -> A
     return row
 
 
-def apply_status(db: Session, topic: str, body: dict) -> Ride:
-    device_id = str(body.get("device_id") or settings.default_device_id)
+def apply_status(db: Session, topic: str, body: dict) -> Ride | None:
+    device_id = str(body.get("device_id") or "").strip()
     ride = ride_for_device(db, device_id)
+    if ride is None:
+        return None
     ride.device_state = str(body.get("state") or "online")
     ride.updated_at = utcnow()
     if topic.endswith("/status") and "cms/" in topic:
@@ -110,11 +114,13 @@ def apply_status(db: Session, topic: str, body: dict) -> Ride:
     return ride
 
 
-def apply_trips(db: Session, topic: str, body: dict) -> Ride:
+def apply_trips(db: Session, topic: str, body: dict) -> Ride | None:
     """Keep each Jetson trip. Same ride id, different started_at. Points are not deleted for other trips."""
     parts = topic.split("/")
-    device_id = str(body.get("deviceId") or body.get("device_id") or (parts[1] if len(parts) >= 3 else settings.default_device_id))
+    device_id = str(body.get("deviceId") or body.get("device_id") or (parts[1] if len(parts) >= 3 else ""))
     ride = ride_for_device(db, device_id)
+    if ride is None:
+        return None
     incoming = []
     for item in body.get("trips") or []:
         if isinstance(item, dict) and item.get("startedAt"):
@@ -144,9 +150,11 @@ def apply_trips(db: Session, topic: str, body: dict) -> Ride:
     return ride
 
 
-def apply_analysis(db: Session, topic: str, body: dict) -> tuple[Ride, str, dict]:
-    device_id = str(body.get("device_id") or settings.default_device_id)
+def apply_analysis(db: Session, topic: str, body: dict) -> tuple[Ride, str, dict] | tuple[None, None, None]:
+    device_id = str(body.get("device_id") or "").strip()
     ride = ride_for_device(db, device_id)
+    if ride is None:
+        return None, None, None
     prefix = str(topic).split("/")[0] if topic else ""
     channel = str(body.get("channel") or prefix).strip().lower()
     if channel not in {"dms", "cms"}:
@@ -205,7 +213,9 @@ def alert_channel(row: Alert) -> str:
 
 
 def raise_sos(db: Session, ride_id: str, passenger: str, lat: float | None, lon: float | None) -> tuple[Ride, Alert, list[str]]:
-    ride = db.get(Ride, ride_id) or ride_for_device(db, settings.default_device_id)
+    ride = db.get(Ride, ride_id)
+    if ride is None:
+        raise LookupError("ride not found")
     ride.passenger = passenger or ride.passenger
     if lat is not None:
         ride.lat = lat

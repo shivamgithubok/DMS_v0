@@ -157,6 +157,12 @@ def test_phone_opens_the_alias_and_the_trip_id(tmp_path, monkeypatch):
         with patch("app.mqtt_ingest.ingest.start"):
             with TestClient(app) as client:
                 with cloud_db.SessionLocal() as db:
+                    from app.models import Ride
+                    from app.devices import ensure_seed_device
+
+                    if db.get(Ride, "ride-1842") is None:
+                        db.add(Ride(id="ride-1842", device_id="orin-nano-01", analysis_json="{}"))
+                    ensure_seed_device(db)
                     apply_trips(db, "dms/orin-nano-01/trips", snapshot)
                     db.commit()
                 history = client.get("/v1/history", params={"deviceId": "orin-nano-01"})

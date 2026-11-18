@@ -347,6 +347,8 @@ def validate_config(cfg: dict) -> None:
     history = section("history")
     if not str(history.get("ride_id") or "").strip():
         errors.append("history.ride_id must be set")
+    if not str(cfg.get("device_id") or "").strip():
+        errors.append("device_id must be set")
     gps = section("gps")
     if str(gps.get("source") or "") not in {"fixed", "nmea", "file"}:
         errors.append("gps.source must be fixed, nmea, or file")
