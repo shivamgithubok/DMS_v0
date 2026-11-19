@@ -100,28 +100,16 @@ Free Render web services sleep after ~15 minutes. The first SOS after sleep can 
 
 ## 4. Phone (VMS Expo repo)
 
-In `Driver-Monitoring-System-` `.env`:
+In the Expo `.env` put **only** the API origin. Do not set a ride id.
 
 ```bash
 EXPO_PUBLIC_TELEMETRY_URL=https://vms-api-XXXX.onrender.com
 EXPO_PUBLIC_MQTT_URL=
 ```
 
-Wire SOS with `cloud/phone-createServices.snippet.ts`. Restart Expo.
+Flow: OTP → `POST /v1/session` → `GET /v1/me/trips` → `GET /v1/rides/{tripId}`. Wire login/home/SOS with `cloud/phone-createServices.snippet.ts`. Full screen map: `cloud/FRONTEND.md`. Restart Expo.
 
-Test:
-
-```bash
-curl -X POST https://vms-api-XXXX.onrender.com/v1/rides/ride-1842/sos \
-  -H 'content-type: application/json' \
-  -d '{"passenger":"Meera Shah","latitude":12.9716,"longitude":77.5946}'
-```
-
-Then:
-
-```
-GET /v1/rides/ride-1842/alerts
-```
+Production needs a Bearer token on `/v1`. Desk without `GUARDIAN_AUTH_REQUIRED` stays open.
 
 ## What goes where
 

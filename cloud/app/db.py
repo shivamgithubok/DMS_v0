@@ -77,6 +77,8 @@ def _ensure_columns() -> None:
                 conn.execute(text("ALTER TABLE rides ADD COLUMN started_at INTEGER DEFAULT 0"))
             if "ended_at" not in cols:
                 conn.execute(text("ALTER TABLE rides ADD COLUMN ended_at INTEGER"))
+            if "passenger_id" not in cols:
+                conn.execute(text("ALTER TABLE rides ADD COLUMN passenger_id VARCHAR(64) DEFAULT ''"))
         if "alerts" in tables:
             cols = {c["name"] for c in inspector.get_columns("alerts")}
             if "channel" not in cols:
@@ -106,6 +108,12 @@ def _ensure_columns() -> None:
                 conn.execute(text("ALTER TABLE trips ADD COLUMN public_id VARCHAR(64)"))
             if "link_expires_at" not in cols:
                 conn.execute(text("ALTER TABLE trips ADD COLUMN link_expires_at BIGINT"))
+            if "claim_code" not in cols:
+                conn.execute(text("ALTER TABLE trips ADD COLUMN claim_code VARCHAR(16)"))
+            if "driver_roster_key" not in cols:
+                conn.execute(text("ALTER TABLE trips ADD COLUMN driver_roster_key VARCHAR(64) DEFAULT ''"))
+            if "driver_known" not in cols:
+                conn.execute(text("ALTER TABLE trips ADD COLUMN driver_known BOOLEAN DEFAULT 0"))
             conn.execute(text(
                 "CREATE UNIQUE INDEX IF NOT EXISTS trips_public_id ON trips (public_id) WHERE public_id IS NOT NULL"
             ))
@@ -160,6 +168,10 @@ def seed(db: Session) -> None:
         return
     existing = db.scalars(select(Guardian).where(Guardian.ride_id == ride_id)).all()
     if existing:
+        from .people import backfill_all
+
+        backfill_all(db)
+        _seed_watchers(db)
         return
     db.add_all(
         [
@@ -192,6 +204,25 @@ def seed(db: Session) -> None:
             ),
         ]
     )
+    from .people import backfill_all
+
+    backfill_all(db)
+    _seed_watchers(db)
+
+
+def _seed_watchers(db: Session) -> None:
+    """Priya and Kabir watch Meera so a later cab can page the same app."""
+    from .people import ensure_person, get_person
+    from .watchers import ensure_link, set_passenger
+
+    ride = db.get(Ride, settings.default_ride_id)
+    meera = ensure_person(db, "p-meera", settings.default_passenger or "Meera Shah", "")
+    if ride is not None:
+        set_passenger(db, ride, meera)
+    for gid in ("g-priya", "g-kabir"):
+        if get_person(db, gid) is None:
+            continue
+        ensure_link(db, gid, meera.id, status="accepted", can_notify=True)
 
 
 def get_db():

@@ -221,6 +221,7 @@ class System:
             "pipeline_ms": round(ds.pipeline_ms, 1),
             "driver_present": ds.face_found,
             "driver_id": ds.identity.driver_id if ds.identity.known else None,
+            "known": bool(ds.identity.known) and ds.identity.driver_id not in {"", "----"},
             "cameras": {name: {"connected": cam.stats.connected, "source": cam.source,
                                "requested": cam.requested or cam.source, "backend": cam.stats.backend,
                                "fps": round(cam.stats.fps, 1), "error": cam.stats.error[:200]}

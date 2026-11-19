@@ -2,15 +2,20 @@
 
 HTTP and WebSocket contract for the phone app. The vehicle talks MQTT to this service. The app talks only to this API.
 
+**Phone integration (screens, login, home, watchers):** `FRONTEND.md`
+
 **Base URL:** `https://<render-host>` (local: `http://127.0.0.1:8000`)
 
-Set `EXPO_PUBLIC_TELEMETRY_URL` to that origin. Leave `EXPO_PUBLIC_MQTT_URL` empty.
+```bash
+EXPO_PUBLIC_TELEMETRY_URL=https://<api-host>
+EXPO_PUBLIC_MQTT_URL=
+```
+
+That is the whole phone `.env`. Do not hardcode `ride-1842`. Home is `GET /v1/me/trips`. Open `tripId` from that list, from push `data.tripId`, or from `vms://trip/{tripId}`.
 
 OpenAPI UI (same host): `/docs`
 
-There is no auth header today. CORS allows any origin.
-
-Default ride id while a real trip id is not wired: `ride-1842`.
+Production `GUARDIAN_AUTH_REQUIRED=1`: send `Authorization: Bearer <token>` on `/v1` except `POST /v1/session` and `POST /v1/session/otp`. Live socket: `?token=`. Desk leaves the flag off. CORS is open on the desk; production uses `CORS_ORIGINS`.
 
 Times named `at` and `lastNotifiedAt` are Unix epoch **milliseconds**. `updatedAt` is an ISO-8601 string.
 
@@ -133,7 +138,43 @@ Liveness. Use this to confirm the API is up and the broker link is live.
 
 The broker host and the last connection error are not in this response.
 
-When the API is deployed with `GUARDIAN_AUTH_REQUIRED=1`, every `/v1` route except `POST /v1/session` and the vehicle `/v1/devices/...` uploads requires `Authorization: Bearer <token>`. The live socket takes the same token as `?token=`. Mint it with `POST /v1/session` and the guardian API key. A local desk leaves `GUARDIAN_AUTH_REQUIRED` unset, and these routes stay open.
+When the API is deployed with `GUARDIAN_AUTH_REQUIRED=1`, every `/v1` route except `POST /v1/session`, `POST /v1/session/otp`, and the vehicle `/v1/devices/...` uploads requires `Authorization: Bearer <token>`. The live socket takes the same token as `?token=`. The JWT `sub` is the person id. A local desk leaves `GUARDIAN_AUTH_REQUIRED` unset, and these routes stay open.
+
+### `POST /v1/session/otp`
+
+Send `{ "phone": "+91 98450 11008", "name": "Priya Shah" }`. Finds the person by digits, or creates one. Desk and `SEED_DEMO=1` echo `{ "ok": true, "personId": "g-priya", "code": "123456", "expiresAt": … }`. Production SMS would drop `code`.
+
+### `POST /v1/session`
+
+OTP login: `{ "phone": "+91 98450 11008", "code": "123456" }` returns `{ "token", "expiresAt", "personId", "guardianId", "authRequired" }`. `guardianId` equals `personId`. There is no `defaultRideId` on the session. The old `{ "key", "guardianId" }` path still mints a token when the guardian API key is set.
+
+### `GET /v1/me`
+
+Bearer required. Person, membership `rides`, and `currentTrip` (first active from `/v1/me/trips`, else newest, else `null`). `defaultRideId` is only a membership shortcut, never an env fallback.
+
+Priya cannot change Kabir’s sharing, capabilities, watch, talk, or push token. Those return `403`. A bad token is `401`. Home is `GET /v1/me/trips`.
+
+### Watchers
+
+Priya watches Meera. The family Honda still uses `ride_members`. A hired cab pages watchers of the passenger on that ride, not Honda-only members.
+
+- `POST /v1/me/watching` `{ "phone" | "personId" }` — ask to watch that person (`pending` when auth is on).
+- `POST /v1/me/watchers` — invite someone to watch you.
+- `POST /v1/watchers/{id}/accept` — the other person accepts.
+- `GET /v1/me/watching` / `GET /v1/me/watchers`
+
+Desk (`GUARDIAN_AUTH_REQUIRED` unset) stores the link as `accepted` immediately.
+
+### Occupants
+
+A hired cab does not page watchers until someone is on that trip.
+
+- Board: `GET /v1/devices/{deviceId}/trip-claim?key=` → `{ "claimCode", "tripId", "rideId" }` for the open trip (device key).
+- Passenger: `POST /v1/trips/claim` `{ "code": "CABME1" }` with her Bearer token. Same as scan-the-QR.
+- `POST /v1/trips/{tripId}/occupants` `{ "personId" }` — same bind; with auth on she can only attach herself.
+- `GET /v1/trips/{tripId}/occupants`
+
+`GET /v1/me/trips` for a watcher lists only trips where that person is an occupant. Honda `ride_members` still see their car without a declare. Device health stays on the vehicle; family SOS/arrival for “Meera’s ride” waits for the occupant.
 
 ### `GET /v1/rides/{rideId}`
 
@@ -383,6 +424,14 @@ Idle JPEG still. Body `{ "key": "…", "track": "driver"|"cabin", "at": 17615600
 ### `POST /v1/devices/{deviceId}/video/live`
 
 Local-mode fallback only (`LIVEKIT_URL` starts with `local`). One JPEG (`image_b64`) plus PCM (`audio_b64`). Not used when `mode` is `livekit`. Phone read: `GET /v1/rides/{rideId}/video/live`.
+
+### Driver report
+
+Driver identity is a local roster id on the Jetson (`enroll_driver.py`). Cloud stores `driver_enrollments` (device + roster key → person). MQTT `dms/{deviceId}/trips` and `/status` may include `driverId` and `known`. Unknown is allowed and does not copy another driver’s `personId`. Watchers are not paged for the driver occupant.
+
+- `POST /v1/devices/{deviceId}/drivers` `{ "key", "rosterKey": "4827", "personId", "name" }` — operator key, no embeddings.
+- `GET /v1/devices/{deviceId}/drivers?key=`
+- Trip JSON `driver`: `{ "known", "rosterKey", "personId", "name" }`
 
 ### `GET /v1/history?deviceId=`
 

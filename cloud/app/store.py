@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 from .config import settings
 from .mapping import audience_for, is_auto_sos, kind_for, seats_from_cms, severity_for, title_for
 from .devices import ride_for_registered_device, touch_device
-from .models import Alert, Guardian, MediaClip, Notice, Ride, Trip, TripPoint, utcnow
+from .models import Alert, Guardian, MediaClip, Notice, Ride, RideMember, Trip, TripPoint, utcnow
 
 
 def ride_for_device(db: Session, device_id: str) -> Ride | None:
@@ -111,6 +111,12 @@ def apply_status(db: Session, topic: str, body: dict) -> Ride | None:
             record_point(db, ride, float(gps["lat"]), float(gps["lon"]), int(gps.get("at") or time.time() * 1000), str(gps.get("fix") or "fixed"))
         if str(body.get("state") or "") == "offline":
             close_open_trips(db, ride.id, int(time.time() * 1000))
+        from .drivers import apply_report
+
+        active = db.scalars(
+            select(Trip).where(Trip.ride_id == ride.id, Trip.status == "active").order_by(Trip.started_at.desc())
+        ).first()
+        apply_report(db, ride, active, body)
     return ride
 
 
@@ -139,6 +145,13 @@ def apply_trips(db: Session, topic: str, body: dict) -> Ride | None:
         path = item.get("path")
         if isinstance(path, list) and path:
             _replace_path(db, trip, path)
+        from .drivers import apply_report
+
+        apply_report(db, ride, trip, item)
+        if last and int(last.get("startedAt") or 0) == trip.started_at:
+            apply_report(db, ride, trip, last)
+        if trip.status == "active":
+            apply_report(db, ride, trip, body)
     if active_starts:
         now = int(time.time() * 1000)
         for other in db.scalars(select(Trip).where(Trip.ride_id == ride.id, Trip.status == "active")).all():
@@ -239,6 +252,8 @@ def raise_sos(db: Session, ride_id: str, passenger: str, lat: float | None, lon:
     now = int(time.time() * 1000)
     for guardian in db.scalars(select(Guardian).where(Guardian.ride_id == ride.id, Guardian.sharing.is_(True))):
         guardian.last_notified_at = now
+    for member in db.scalars(select(RideMember).where(RideMember.ride_id == ride.id, RideMember.sharing.is_(True))):
+        member.last_notified_at = now
     db.add(
         Notice(
             id=f"notice-{uuid.uuid4().hex[:10]}",
@@ -442,6 +457,7 @@ def trip_public(ride: Ride, trip: Trip, db: Session | None = None) -> dict:
         "alertCount": count,
         "start": _coord(trip.start_lat, trip.start_lon),
         "end": _coord(trip.end_lat, trip.end_lon),
+        "driver": _driver_public(trip, db),
     }
 
 
@@ -452,6 +468,22 @@ def _number(value, fallback):
         return float(value)
     except (TypeError, ValueError):
         return fallback
+
+
+def _driver_public(trip: Trip | None, db: Session | None) -> dict:
+    empty = {"known": False, "rosterKey": "", "personId": "", "name": ""}
+    if trip is None:
+        return empty
+    if db is None:
+        return {
+            "known": bool(getattr(trip, "driver_known", False)),
+            "rosterKey": getattr(trip, "driver_roster_key", "") or "",
+            "personId": "",
+            "name": "",
+        }
+    from .drivers import public_driver
+
+    return public_driver(db, trip)
 
 
 def _coord(lat, lon) -> dict | None:
@@ -486,6 +518,10 @@ def _upsert_trip(db: Session, ride: Ride, item: dict) -> Trip:
         trip.end_lat = float(end["lat"])
         trip.end_lon = float(end["lon"])
     stamp_link(trip)
+    if not trip.claim_code:
+        from .occupants import ensure_claim_code
+
+        ensure_claim_code(db, trip)
     return trip
 
 
@@ -566,6 +602,7 @@ def ride_public(ride: Ride, db: Session | None = None, started_at: int | None = 
     body["route"] = [{"latitude": point.lat, "longitude": point.lon} for point in points[:200]]
     if trip.end_lat is not None and trip.end_lon is not None:
         body["position"] = {"latitude": trip.end_lat, "longitude": trip.end_lon}
+    body["driver"] = _driver_public(trip, db)
     return body
 
 
@@ -581,6 +618,12 @@ def history_public(db: Session, ride: Ride) -> dict:
         "safetyStatus": ride.safety_status,
         "score": ride.score,
         "alertCount": len(count),
+        "driver": _driver_public(
+            db.scalars(select(Trip).where(Trip.ride_id == ride.id).order_by(Trip.started_at.desc())).first(),
+            db,
+        )
+        if db is not None
+        else {"known": False, "rosterKey": "", "personId": "", "name": ""},
     }
 
 
@@ -600,6 +643,11 @@ def resolve_ride(db: Session, key: str, started_at: int | None = None) -> tuple[
 
 
 def sharing_on(db: Session, ride_id: str) -> bool:
+    from .people import backfill_ride
+
+    backfill_ride(db, ride_id)
+    if any(db.scalars(select(RideMember).where(RideMember.ride_id == ride_id, RideMember.sharing.is_(True))).all()):
+        return True
     return any(
         db.scalars(select(Guardian).where(Guardian.ride_id == ride_id, Guardian.sharing.is_(True))).all()
     )

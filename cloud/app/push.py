@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .mapping import audience_for
-from .models import Guardian, Trip
+from .models import Guardian, Person, Ride, RideMember, Trip
 
 log = logging.getLogger("vms.push")
 
@@ -41,11 +41,44 @@ def trip_name(db: Session, ride_id: str, alert) -> str:
     return ride_id
 
 
+def trip_for_ride(db: Session, ride_id: str) -> Trip | None:
+    trip = db.scalars(
+        select(Trip).where(Trip.ride_id == ride_id, Trip.status == "active").order_by(Trip.started_at.desc())
+    ).first()
+    if trip is not None:
+        return trip
+    return db.scalars(select(Trip).where(Trip.ride_id == ride_id).order_by(Trip.started_at.desc())).first()
+
+
 def tokens_for(db: Session, ride_id: str) -> list[str]:
+    tokens: list[str] = []
+    seen: set[str] = set()
+
+    def add(token: str) -> None:
+        value = (token or "").strip()
+        if value and value not in seen:
+            seen.add(value)
+            tokens.append(value)
+
+    ride = db.get(Ride, ride_id)
+    if ride is not None:
+        from .watchers import notify_people
+
+        for person in notify_people(db, ride, trip_for_ride(db, ride_id)):
+            add(person.push_token)
     rows = db.scalars(
         select(Guardian).where(Guardian.ride_id == ride_id, Guardian.can_notify.is_(True))
     ).all()
-    return [row.push_token.strip() for row in rows if (row.push_token or "").strip()]
+    for row in rows:
+        add(row.push_token)
+    members = db.scalars(
+        select(RideMember).where(RideMember.ride_id == ride_id, RideMember.can_notify.is_(True))
+    ).all()
+    for member in members:
+        person = db.get(Person, member.person_id)
+        if person is not None:
+            add(person.push_token)
+    return tokens
 
 
 def notify(db: Session, ride_id: str, alert) -> int:

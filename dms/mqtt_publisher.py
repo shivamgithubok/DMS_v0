@@ -134,6 +134,15 @@ class Outbox:
             self.db.close()
 
 
+def _driver_report(shared) -> dict:
+    ident = getattr(getattr(shared, "driver", None), "identity", None)
+    known = bool(getattr(ident, "known", False))
+    roster = str(getattr(ident, "driver_id", "") or "")
+    if not known or roster in {"", "----"}:
+        return {"driverId": None, "known": False}
+    return {"driverId": roster, "known": True}
+
+
 class MqttPublisher(threading.Thread):
     def __init__(self, cfg, bus: A.AlertBus, shared, status_provider=None) -> None:
         super().__init__(name="mqtt-publisher", daemon=True)
@@ -411,7 +420,25 @@ class MqttPublisher(threading.Thread):
         body = getattr(self.shared, "history", None)
         if not isinstance(body, dict) or not body.get("trips"):
             return
-        self.client.publish(self.topic_trips, json.dumps(body, separators=(",", ":")),
+        ident = _driver_report(self.shared)
+        payload = dict(body)
+        payload["driverId"] = ident["driverId"]
+        payload["known"] = ident["known"]
+        last = payload.get("lastTrip")
+        if isinstance(last, dict):
+            last = dict(last)
+            last.update(ident)
+            payload["lastTrip"] = last
+        trips = []
+        for item in payload.get("trips") or []:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            if (row.get("status") or "") == "active":
+                row.update(ident)
+            trips.append(row)
+        payload["trips"] = trips
+        self.client.publish(self.topic_trips, json.dumps(payload, separators=(",", ":")),
                             qos=int(self.cfg.heartbeat_qos), retain=True)
 
     def _publish_state(self) -> None:

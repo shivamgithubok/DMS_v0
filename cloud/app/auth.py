@@ -2,20 +2,25 @@
 
 The vehicle keeps using the device key. The phone uses a bearer token minted
 by POST /v1/session. When GUARDIAN_AUTH_REQUIRED is off, phone routes stay
-open so the current local demo keeps working.
+open so the current local demo keeps working. The JWT subject is a person id.
 """
 
 from __future__ import annotations
 
+import hashlib
+import hmac
+import secrets
 import time
 
 import jwt
-from fastapi import HTTPException
+from fastapi import HTTPException, Request
 
 from .config import settings
 
 DEV_MEDIA_KEY = "dev-media-key"
 _ISSUER = "vms-guardian"
+_OTP_TTL_S = 300
+_OTPS: dict[str, tuple[str, float]] = {}
 
 
 def session_configured() -> bool:
@@ -53,9 +58,9 @@ def bearer_token(header: str | None) -> str:
 
 
 def check_phone_session(header: str | None) -> str | None:
-    """Return the guardian id, or None when auth is off. Raise 401 when it is on."""
+    """Return the person id, or None when auth is off. Raise 401 when it is on."""
     if not settings.auth_required:
-        return None
+        return peek_person_id(header)
     token = bearer_token(header)
     if not token or not settings.session_secret:
         raise HTTPException(401, "sign in required")
@@ -63,6 +68,57 @@ def check_phone_session(header: str | None) -> str | None:
         return guardian_id_from_token(token)
     except jwt.PyJWTError as exc:
         raise HTTPException(401, "sign in required") from exc
+
+
+def peek_person_id(header: str | None) -> str | None:
+    token = bearer_token(header)
+    if not token or not settings.session_secret:
+        return None
+    try:
+        return guardian_id_from_token(token)
+    except jwt.PyJWTError:
+        return None
+
+
+def actor_id(request: Request) -> str | None:
+    return getattr(request.state, "person_id", None)
+
+
+def require_self(request: Request, person_id: str) -> None:
+    if not settings.auth_required:
+        return
+    actor = actor_id(request)
+    if not actor or actor != str(person_id or ""):
+        raise HTTPException(403, "not your account")
+
+
+def digits(phone: str) -> str:
+    return "".join(ch for ch in str(phone or "") if ch.isdigit())
+
+
+def issue_otp(phone: str) -> tuple[str, int]:
+    key = digits(phone)
+    if len(key) < 8:
+        raise HTTPException(400, "phone is required")
+    code = f"{secrets.randbelow(1_000_000):06d}"
+    _OTPS[key] = (hashlib.sha256(code.encode()).hexdigest(), time.time() + _OTP_TTL_S)
+    return code, int(time.time() + _OTP_TTL_S) * 1000
+
+
+def check_otp(phone: str, code: str) -> None:
+    key = digits(phone)
+    row = _OTPS.get(key)
+    if row is None or time.time() > row[1]:
+        raise HTTPException(401, "code expired")
+    digest = hashlib.sha256(str(code or "").encode()).hexdigest()
+    if not hmac.compare_digest(digest, row[0]):
+        raise HTTPException(401, "bad code")
+    _OTPS.pop(key, None)
+
+
+def echo_otp() -> bool:
+    """Desk and seeded demo return the code in JSON. Production SMS would replace this."""
+    return settings.seed_demo or not settings.auth_required
 
 
 def check_device_key(key: str) -> None:

@@ -33,6 +33,7 @@ class Ride(Base):
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     device_id: Mapped[str] = mapped_column(String(128), default="", index=True)
     passenger: Mapped[str] = mapped_column(String(128), default="")
+    passenger_id: Mapped[str] = mapped_column(String(64), default="")
     safety_status: Mapped[str] = mapped_column(String(32), default="safe")
     driver_state: Mapped[str] = mapped_column(String(32), default="attentive")
     device_state: Mapped[str] = mapped_column(String(32), default="offline")
@@ -76,6 +77,51 @@ class Alert(Base):
     clip_id: Mapped[str] = mapped_column(String(64), default="")
     trip_started_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     story: Mapped[str] = mapped_column(Text, default="")
+
+
+class Person(Base):
+    """A human. Roles (guardian, driver, passenger) attach on a ride or a trip."""
+
+    __tablename__ = "people"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    phone: Mapped[str] = mapped_column(String(64), default="")
+    push_token: Mapped[str] = mapped_column(String(512), default="")
+
+
+class Watcher(Base):
+    """Priya watches Meera. A new cab can page Priya without adding her to that ride."""
+
+    __tablename__ = "watchers"
+    __table_args__ = (UniqueConstraint("watcher_id", "subject_id", name="watcher_subject"),)
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
+    watcher_id: Mapped[str] = mapped_column(String(64), index=True)
+    subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="pending")
+    can_notify: Mapped[bool] = mapped_column(Boolean, default=True)
+    can_watch: Mapped[bool] = mapped_column(Boolean, default=False)
+    can_talk: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class RideMember(Base):
+    """This person on this ride channel. The phone still lists them as guardians."""
+
+    __tablename__ = "ride_members"
+    __table_args__ = (UniqueConstraint("ride_id", "person_id", name="ride_member_person"),)
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ride_id: Mapped[str] = mapped_column(String(64), index=True)
+    person_id: Mapped[str] = mapped_column(String(64), index=True)
+    role: Mapped[str] = mapped_column(String(32), default="guardian")
+    relationship: Mapped[str] = mapped_column(String(64), default="")
+    sharing: Mapped[bool] = mapped_column(Boolean, default=True)
+    can_notify: Mapped[bool] = mapped_column(Boolean, default=True)
+    can_watch: Mapped[bool] = mapped_column(Boolean, default=False)
+    can_talk: Mapped[bool] = mapped_column(Boolean, default=False)
+    last_notified_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
 class Guardian(Base):
@@ -154,6 +200,34 @@ class Trip(Base):
     end_lat: Mapped[float | None] = mapped_column(Float, nullable=True)
     end_lon: Mapped[float | None] = mapped_column(Float, nullable=True)
     link_expires_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    claim_code: Mapped[str | None] = mapped_column(String(16), nullable=True, unique=True, index=True)
+    driver_roster_key: Mapped[str] = mapped_column(String(64), default="")
+    driver_known: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class DriverEnrollment(Base):
+    """This Jetson roster key is this person. Embeddings never leave the board."""
+
+    __tablename__ = "driver_enrollments"
+    __table_args__ = (UniqueConstraint("device_id", "roster_key", name="driver_enroll_device_roster"),)
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    device_id: Mapped[str] = mapped_column(String(128), index=True)
+    roster_key: Mapped[str] = mapped_column(String(64), index=True)
+    person_id: Mapped[str] = mapped_column(String(64), index=True)
+
+
+class TripOccupant(Base):
+    """This person is on this trip. Family pages wait until a passenger is attached."""
+
+    __tablename__ = "trip_occupants"
+    __table_args__ = (UniqueConstraint("ride_id", "started_at", "person_id", name="trip_occupant_person"),)
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ride_id: Mapped[str] = mapped_column(String(64), index=True)
+    started_at: Mapped[int] = mapped_column(BigInteger, index=True)
+    person_id: Mapped[str] = mapped_column(String(64), index=True)
+    role: Mapped[str] = mapped_column(String(32), default="passenger")
 
 
 class Place(Base):
