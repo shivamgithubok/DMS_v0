@@ -220,6 +220,17 @@ class GpsState:
 
 
 @dataclass
+class TripClaimState:
+    """Cabin QR payload from GET /v1/devices/{id}/trip-claim."""
+
+    code: str = ""
+    trip_id: str = ""
+    ride_id: str = ""
+    started_at: int = 0
+    status: str = "idle"  # idle | ready | waiting | error
+
+
+@dataclass
 class MqttState:
     enabled: bool = False
     connected: bool = False
@@ -243,6 +254,7 @@ class SharedState:
         self.webrtc = WebRtcState()
         self.consent = ConsentState()
         self.gps = GpsState()
+        self.trip_claim = TripClaimState()
         self.history = None  # latest trip list for Guardian; rows stay in history.sqlite3
         self.system = None  # telemetry.SystemStats
         self.hardware = ""

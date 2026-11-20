@@ -75,7 +75,7 @@ LAYOUT = (
 VIDEO_RECT = QRectF(592, 50, 1330, 1118)
 MODES = ("coach", "dms", "cms", "split")
 CMS_LAYOUT = (
-    ("Occupancy", QRectF(24, 50, 542, 320)),
+    ("Trip QR", QRectF(24, 50, 542, 320)),
     ("Seat Map", QRectF(24, 388, 542, 400)),
     ("Objects", QRectF(24, 806, 542, 348)),
     ("Cabin Audio", QRectF(24, 1172, 542, 242)),
@@ -147,6 +147,7 @@ class Dashboard(QWidget):
         self.f_alert = _font(30, QFont.Weight.Medium, self.family)
         self.f_coach = _font(64, QFont.Weight.DemiBold, self.family)
         self._frame_cache: dict = {}
+        self._qr_cache: tuple | None = None
         self._bg_image: QImage | None = None
         self._bg_ts = 0.0
         self._pan_x: float | None = None
@@ -346,6 +347,58 @@ class Dashboard(QWidget):
         self._text(p, x1, y, label, C.label, self.f_row)
         self._text(p, x2, y, value, color, self.f_value, align="right")
 
+    def _qr_qimage(self, code: str, px: int) -> QImage | None:
+        token = (code, int(px))
+        if self._qr_cache is not None and self._qr_cache[0] == token:
+            return self._qr_cache[1]
+        try:
+            encoder = cv2.QRCodeEncoder.create()
+            bits = encoder.encode(code)
+        except Exception:
+            return None
+        if bits is None or bits.size == 0:
+            return None
+        if bits.ndim == 3:
+            bits = bits[:, :, 0]
+        modules = (bits > 127).astype(np.uint8)
+        # Quiet zone + invert so modules are black on white for phone cameras.
+        padded = np.pad(modules, 2, constant_values=0)
+        gray = np.where(padded > 0, 0, 255).astype(np.uint8)
+        side = max(32, int(px))
+        bgr = cv2.cvtColor(cv2.resize(gray, (side, side), interpolation=cv2.INTER_NEAREST), cv2.COLOR_GRAY2BGR)
+        img = QImage(bgr.data, side, side, int(bgr.strides[0]), QImage.Format.Format_BGR888).copy()
+        self._qr_cache = (token, img)
+        return img
+
+    def _trip_qr_card(self, p: QPainter, r: QRectF, framed: bool = False) -> None:
+        claim = getattr(self.shared, "trip_claim", None)
+        code = str(getattr(claim, "code", "") or "")
+        status = str(getattr(claim, "status", "idle") or "idle")
+        if framed:
+            p.setPen(QPen(C.panel_border, 1.6))
+            p.setBrush(C.panel)
+            p.drawRoundedRect(r, 10, 10)
+        title_y = r.top() + 36
+        self._text(p, r.center().x(), title_y, "Scan to join trip", C.title, self.f_tag, "center",
+                   max_w=r.width() - 24)
+        if not code:
+            waiting = "No open trip" if status in ("waiting", "idle") else "Claim code unavailable"
+            self._text(p, r.center().x(), r.center().y() + 12, waiting, C.dim, self.f_row, "center",
+                       max_w=r.width() - 32)
+            return
+        qr_side = min(r.width() - 48, r.height() - 120)
+        qr_rect = QRectF(r.center().x() - qr_side / 2, r.top() + 52, qr_side, qr_side)
+        img = self._qr_qimage(code, int(qr_side))
+        if img is not None:
+            p.drawImage(qr_rect, img)
+        else:
+            p.fillRect(qr_rect, C.white)
+            self._text(p, qr_rect.center().x(), qr_rect.center().y() + 8, code, C.bg, self.f_alert, "center",
+                       max_w=qr_rect.width() - 16)
+        grouped = " ".join(code[i:i + 4] for i in range(0, len(code), 4)) or code
+        self._text(p, r.center().x(), r.bottom() - 22, grouped, C.white, self.f_callout, "center",
+                   max_w=r.width() - 24)
+
     # ------------------------------------------------------------------ paint
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -406,7 +459,8 @@ class Dashboard(QWidget):
             line, color = "Eyes on the road", C.green
         else:
             line, color = alert.description or alert.title, C.amber
-        self._text(p, W / 2, H / 2, line, color, self.f_coach, "center", max_w=W - 160)
+        self._text(p, 80, H / 2, line, color, self.f_coach, max_w=1680)
+        self._trip_qr_card(p, QRectF(1860, 360, 660, 820), framed=True)
 
     def _render_dms(self, p: QPainter) -> None:
         ds = self.shared.driver
@@ -424,6 +478,7 @@ class Dashboard(QWidget):
         self._inference(p, r_inf, ds)
         self._alert(p, r_alert, now)
         self._system(p, r_sys, ds)
+        self._trip_qr_card(p, QRectF(VIDEO_RECT.right() - 268, VIDEO_RECT.bottom() - 308, 248, 288), framed=True)
 
     # ------------------------------------------------------------------ background + video
     def _background(self, p: QPainter, ds) -> None:
@@ -994,6 +1049,7 @@ class Dashboard(QWidget):
         self._alert(p, r_ca, now, channel="cms")
         self._audio(p, r_audio)
         self._system(p, r_sys, self.shared.driver, extra=f"cabin {cabin.fps:.0f} FPS")
+        self._trip_qr_card(p, QRectF(r_cab.right() - 248, r_cab.bottom() - 288, 228, 268), framed=True)
 
     def _cover(self, p: QPainter, key: str, frame, stamp, rect: QRectF):
         if frame is None:
@@ -1057,19 +1113,8 @@ class Dashboard(QWidget):
             self._text(p, banner.center().x(), banner.top() + 36, "CHILD PRESENT", C.white, self.f_callout, "center")
         p.restore()
 
-    def _occupancy(self, p: QPainter, r: QRectF, cabin) -> None:
-        x1, x2 = r.left() + 34, r.right() - 34
-        if not cabin.connected and cabin.frame is None:
-            self._text(p, x1, r.top() + 110, "Cabin camera off", C.dim, self.f_row)
-            return
-        y = r.top() + 100
-        if not cabin.seats:
-            self._row(p, x1, x2, y, "Occupants", str(cabin.occupants), C.white)
-            return
-        for seat in cabin.seats:
-            color = {"adult": C.green, "child": C.amber, "unknown": C.blue, "empty": C.dim}.get(seat.occupant, C.dim)
-            self._row(p, x1, x2, y, seat.name.replace("_", " ").title(), seat.occupant.title(), color)
-            y += 48
+    def _occupancy(self, p: QPainter, r: QRectF, _cabin) -> None:
+        self._trip_qr_card(p, r.adjusted(8, 48, -8, -8), framed=False)
 
     def _seat_map(self, p: QPainter, r: QRectF, cabin) -> None:
         by_name = {s.name: s for s in cabin.seats}

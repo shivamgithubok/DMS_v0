@@ -11,7 +11,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import auth, consent, drivers, occupants, people, watchers
+from . import auth, consent, drivers, occupants, people, watchers, msg91
 from . import devices as device_reg
 from .config import settings
 from .db import get_db, init_db
@@ -255,6 +255,11 @@ def request_otp(body: OtpIn, db: Session = Depends(get_db)):
         )
         db.commit()
     code, expires_at = auth.issue_otp(body.phone)
+    if msg91.configured():
+        try:
+            msg91.send_otp(body.phone, code)
+        except msg91.SmsError as exc:
+            raise HTTPException(exc.status, exc.detail) from exc
     out = {"ok": True, "personId": person.id, "expiresAt": expires_at}
     if auth.echo_otp():
         out["code"] = code

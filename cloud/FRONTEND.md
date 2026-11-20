@@ -54,7 +54,7 @@ OTP → session token → GET /v1/me
 ```
 
 1. `POST /v1/session/otp` `{ "phone": "+91 …", "name": "Priya Shah" }`
-2. Production SMS would send the code. Desk / `SEED_DEMO=1` echoes `code` in JSON.
+2. Until MSG91 is configured, **`code` is in the JSON** (placeholder OTP). Show or auto-fill it. After MSG91 keys are set, SMS is sent and `code` is omitted.
 3. `POST /v1/session` `{ "phone", "code" }` → `{ token, expiresAt, personId, guardianId, authRequired }`
 4. Store the token. `guardianId` equals `personId`.
 5. Home is **`GET /v1/me/trips`**, not a hardcoded ride. `GET /v1/me` also returns `currentTrip` (first active, else newest, else `null`).
@@ -109,7 +109,7 @@ There is no `PATCH` or `DELETE` for guardians, rides, or alerts. Priya cannot ch
 { "ok": true, "personId": "g-priya", "expiresAt": 1761560300000, "code": "123456" }
 ```
 
-`code` is only present on desk / seed demo.
+`code` is present whenever MSG91 is not configured (including VPS). Treat it as the placeholder login OTP. Once `MSG91_AUTHKEY` and `MSG91_TEMPLATE_ID` are set, SMS is sent and `code` is omitted.
 
 ### `POST /v1/session`
 

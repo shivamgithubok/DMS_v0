@@ -47,3 +47,9 @@ services:
         sync: false
       - key: CORS_ORIGINS
         sync: false
+      - key: MSG91_AUTHKEY
+        sync: false
+      - key: MSG91_TEMPLATE_ID
+        sync: false
+      - key: MSG91_COUNTRY
+        value: "91"

@@ -117,8 +117,10 @@ def check_otp(phone: str, code: str) -> None:
 
 
 def echo_otp() -> bool:
-    """Desk and seeded demo return the code in JSON. Production SMS would replace this."""
-    return settings.seed_demo or not settings.auth_required
+    """Return the OTP in JSON until MSG91 is configured. App uses this as the placeholder."""
+    from . import msg91
+
+    return (not msg91.configured()) or settings.seed_demo or not settings.auth_required
 
 
 def check_device_key(key: str) -> None:

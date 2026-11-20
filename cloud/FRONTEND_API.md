@@ -142,7 +142,7 @@ When the API is deployed with `GUARDIAN_AUTH_REQUIRED=1`, every `/v1` route exce
 
 ### `POST /v1/session/otp`
 
-Send `{ "phone": "+91 98450 11008", "name": "Priya Shah" }`. Finds the person by digits, or creates one. Desk and `SEED_DEMO=1` echo `{ "ok": true, "personId": "g-priya", "code": "123456", "expiresAt": … }`. Production SMS would drop `code`.
+Send `{ "phone": "+91 98450 11008", "name": "Priya Shah" }`. Finds the person by digits, or creates one. Until MSG91 is configured, the response includes `code` (placeholder). Example: `{ "ok": true, "personId": "g-priya", "code": "123456", "expiresAt": … }`. After `MSG91_AUTHKEY` and `MSG91_TEMPLATE_ID` are set, SMS is sent (`##OTP##` in the template) and `code` is omitted.
 
 ### `POST /v1/session`
 

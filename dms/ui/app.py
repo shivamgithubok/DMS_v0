@@ -59,6 +59,7 @@ class StatePublisher(threading.Thread):
             self._cabin_ts = cabin.frame_ts
         return {"driver": driver, "passenger": cabin, "vlm": s.vlm, "audio": s.audio, "mqtt": s.mqtt,
                 "gps": s.gps, "system": s.system, "hardware": s.hardware, "device_id": s.device_id,
+                "trip_claim": getattr(s, "trip_claim", None),
                 "alerts": self.bus.recent(12)}
 
     def run(self) -> None:
@@ -68,7 +69,9 @@ class StatePublisher(threading.Thread):
             gps = self.shared.gps
             seq = (self.shared.driver.seq, self.shared.vlm.calls, self.shared.audio.level_dbfs,
                    len(self.bus.history), self.shared.mqtt.acked, cabin.frame_ts, cabin.occupants,
-                   cabin.child_present, len(cabin.objects), gps.fix, gps.lat, gps.lon)
+                   cabin.child_present, len(cabin.objects), gps.fix, gps.lat, gps.lon,
+                   getattr(self.shared.trip_claim, "code", ""),
+                   getattr(self.shared.trip_claim, "status", ""))
             if seq == last_seq:
                 continue
             last_seq = seq
@@ -82,7 +85,7 @@ class _StateView:
     """UI side: same attributes the Dashboard reads from SharedState."""
 
     def __init__(self) -> None:
-        from ..state import AudioState, DriverState, GpsState, MqttState, PassengerState, VlmState
+        from ..state import AudioState, DriverState, GpsState, MqttState, PassengerState, TripClaimState, VlmState
 
         self.driver = DriverState()
         self.passenger = PassengerState()
@@ -93,6 +96,7 @@ class _StateView:
         self.system = None
         self.hardware = ""
         self.device_id = ""
+        self.trip_claim = TripClaimState()
         self.alerts: list = []
 
     def apply(self, snap: dict) -> None:

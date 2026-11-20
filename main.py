@@ -155,6 +155,12 @@ class System:
             history = TripHistory(cfg, self.shared, self.bus)
             history.start()
             self.workers.append(history)
+        if cfg.webrtc.api_url and cfg.device_id:
+            from dms.trip_claim import TripClaimPoller
+
+            claim = TripClaimPoller(cfg, self.shared)
+            claim.start()
+            self.workers.append(claim)
         if cfg.mqtt.enabled:
             from dms.mqtt_publisher import MqttPublisher
 

@@ -48,6 +48,10 @@ class Settings:
         self.media_dir = os.environ.get("MEDIA_DIR", "data/media")
         self.clip_ttl_days = int(os.environ.get("CLIP_TTL_DAYS", "30"))
         self.fcm_server_key = os.environ.get("FCM_SERVER_KEY", "")
+        self.msg91_authkey = os.environ.get("MSG91_AUTHKEY", "")
+        self.msg91_template_id = os.environ.get("MSG91_TEMPLATE_ID", "")
+        self.msg91_country = os.environ.get("MSG91_COUNTRY", "91")
+        self.msg91_otp_expiry_min = int(os.environ.get("MSG91_OTP_EXPIRY_MIN", "5"))
 
 
 settings = Settings()
