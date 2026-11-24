@@ -102,8 +102,11 @@ Left/right labels are from the driver's point of view, as in the reference: a no
 ```bash
 git clone <this repo> ~/orin-dms && cd ~/orin-dms
 ./setup_jetson.sh --full        # apt, .venv, models, TensorRT engines, llama.cpp for this board
+./register.sh --api http://<VPS>:8001 --key "$OPERATOR_KEY" --id orin-bus-02 --name "Cab B"
+# re-run is safe with the same --id; it will not create a second cloud device
 python3 tools/enroll_driver.py --id 4827 --name "Emily Carter" --age 28 --camera auto:0
-./run.sh                        # starts the VLM server (if downloaded) and the dashboard
+set -a && source config/device-media.env && set +a
+./run.sh --webrtc               # starts the VLM server (if downloaded) and the dashboard
 ```
 
 `./setup_jetson.sh` reads this board's L4T, CUDA, and Python (3.10 or newer). It does not assume JetPack 6 or a 15 W power mode. `nvpmodel` is left as the image set it; mode numbers differ by kit. Packages come from `requirements.txt` plus `constraints.txt` (numpy 1.26 / protobuf 4.x when those wheels exist). A pin with no wheel for this Python is retried looser, one package at a time. `onnxruntime-gpu` is taken from the Jetson AI Lab index that matches this JetPack and CUDA (`JETSON_PIP_INDEX` overrides it). If that index has no wheel, CPU ONNX Runtime is installed and the detectors still use TensorRT engines built here with `trtexec`. Entry-point scripts switch into `.venv` by themselves, so a plain `python3 main.py` works.

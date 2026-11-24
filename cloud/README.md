@@ -107,7 +107,7 @@ EXPO_PUBLIC_TELEMETRY_URL=https://vms-api-XXXX.onrender.com
 EXPO_PUBLIC_MQTT_URL=
 ```
 
-Flow: OTP → `POST /v1/session` → `GET /v1/me/trips` → `GET /v1/rides/{tripId}`. Wire login/home/SOS with `cloud/phone-createServices.snippet.ts`. Full screen map: `cloud/FRONTEND.md`. Restart Expo.
+Flow: OTP → `POST /v1/session` → `GET /v1/me/trips` → `GET /v1/rides/{tripId}`. Phone contract: `cloud/FRONTEND.md`. Restart Expo.
 
 Production needs a Bearer token on `/v1`. Desk without `GUARDIAN_AUTH_REQUIRED` stays open.
 

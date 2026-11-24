@@ -373,7 +373,7 @@ Times and thresholds are **defaults**; fleets can retune. Severity in the app ma
 | FAQ | Section 6.9 and glossary |
 | OTP / SMS setup | Section 13 |
 
-Engineer-level API and MQTT details live elsewhere (`cloud/FRONTEND.md`, `README.md`). Do not copy those secrets or topic names into client PDFs.
+Engineer-level API details for the phone: `cloud/FRONTEND.md`. MQTT stays in `README.md`. Do not copy secrets or topic names into client PDFs.
 
 ---
 

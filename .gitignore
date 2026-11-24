@@ -12,6 +12,8 @@ venv/
 
 # Device-local config and secrets. Other Jetsons copy the example files.
 config/dms.yaml
+config/device-binding.json
+config/device-media.env
 .env
 .env.*
 !.env.example
