@@ -38,6 +38,20 @@ from .state import MqttState
 
 log = logging.getLogger("dms.mqtt")
 
+# Kept until last when the outbox is over its cap. Coaching alerts are dropped first.
+DURABLE_ALERTS = {
+    "DROWSINESS",
+    "DRIVER_ABSENT",
+    "SCREAM",
+    "ALTERCATION",
+    "CHILD_PRESENT",
+    "PASSENGER_AGGRESSIVE",
+    "SOS",
+    "CAMERA_BLOCKED",
+    "ARRIVED",
+    "UNEXPECTED_STOP",
+}
+
 
 class Outbox:
     """Durable FIFO of pending messages (SQLite WAL, safe across threads)."""
@@ -59,11 +73,36 @@ class Outbox:
             cur = self.db.execute("INSERT INTO outbox (topic, payload, qos, created) VALUES (?, ?, ?, ?)",
                                   (topic, payload, qos, time.time()))
             count = self.db.execute("SELECT COUNT(*) FROM outbox").fetchone()[0]
-            if count > self.max_rows:  # bounded disk use: drop the oldest beyond the cap
-                self.db.execute("DELETE FROM outbox WHERE id IN (SELECT id FROM outbox ORDER BY id LIMIT ?)",
-                                (count - self.max_rows,))
-                log.warning("outbox over %d rows, dropped %d oldest", self.max_rows, count - self.max_rows)
+            if count > self.max_rows:
+                self._trim(count - self.max_rows)
             return cur.lastrowid
+
+    def _trim(self, overflow: int) -> None:
+        """Drop coaching rows before drowsiness, SOS, and the other durable alerts."""
+        rows = self.db.execute("SELECT id, payload FROM outbox ORDER BY id").fetchall()
+        bare: list[int] = []
+        coaching: list[int] = []
+        durable: list[int] = []
+        for row_id, payload in rows:
+            kind = ""
+            try:
+                kind = str(json.loads(payload).get("type") or "")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                kind = ""
+            if kind in DURABLE_ALERTS:
+                durable.append(row_id)
+            elif not kind:
+                bare.append(row_id)
+            else:
+                coaching.append(row_id)
+        drop = (bare + coaching)[:overflow]
+        if len(drop) < overflow:
+            drop.extend(durable[: overflow - len(drop)])
+        if not drop:
+            return
+        marks = ",".join("?" for _ in drop)
+        self.db.execute(f"DELETE FROM outbox WHERE id IN ({marks})", drop)
+        log.warning("outbox over %d rows, dropped %d (coaching before durable alerts)", self.max_rows, len(drop))
 
     def due(self, limit: int, retry_after: float, exclude: set) -> list[tuple]:
         now = time.time()
@@ -93,6 +132,15 @@ class Outbox:
     def close(self) -> None:
         with self.lock:
             self.db.close()
+
+
+def _driver_report(shared) -> dict:
+    ident = getattr(getattr(shared, "driver", None), "identity", None)
+    known = bool(getattr(ident, "known", False))
+    roster = str(getattr(ident, "driver_id", "") or "")
+    if not known or roster in {"", "----"}:
+        return {"driverId": None, "known": False}
+    return {"driverId": roster, "known": True}
 
 
 class MqttPublisher(threading.Thread):
@@ -130,6 +178,7 @@ class MqttPublisher(threading.Thread):
         self.acked = 0
         self.failed = 0
         self.last_error = ""
+        self._trip_token: tuple | None = None
         proto = str(self.cfg.get("protocol", "auto")).lower()
         self._auto_protocol = proto == "auto"
         self._protocol = mqtt.MQTTv311 if proto in ("3", "3.1.1", "311", "v311") else mqtt.MQTTv5
@@ -216,6 +265,7 @@ class MqttPublisher(threading.Thread):
                 self._drain_analysis()
                 if self._connected.is_set():
                     self._flush()
+                    self._publish_trips_if_changed()
                     if time.monotonic() - last_heartbeat >= float(self.cfg.heartbeat_s):
                         last_heartbeat = time.monotonic()
                         self._send_status("online")
@@ -368,11 +418,44 @@ class MqttPublisher(threading.Thread):
                             qos=int(self.cfg.heartbeat_qos), retain=True)
         self._send_trips()
 
+    def _publish_trips_if_changed(self) -> None:
+        """Push a new or ended trip as soon as history has it, not on the next heartbeat."""
+        body = getattr(self.shared, "history", None)
+        if not isinstance(body, dict) or not body.get("trips"):
+            return
+        token = tuple(
+            (int(item.get("startedAt") or 0), str(item.get("status") or ""))
+            for item in body.get("trips") or []
+            if isinstance(item, dict)
+        )
+        if token == self._trip_token:
+            return
+        self._send_trips()
+        self._trip_token = token
+
     def _send_trips(self) -> None:
         body = getattr(self.shared, "history", None)
         if not isinstance(body, dict) or not body.get("trips"):
             return
-        self.client.publish(self.topic_trips, json.dumps(body, separators=(",", ":")),
+        ident = _driver_report(self.shared)
+        payload = dict(body)
+        payload["driverId"] = ident["driverId"]
+        payload["known"] = ident["known"]
+        last = payload.get("lastTrip")
+        if isinstance(last, dict):
+            last = dict(last)
+            last.update(ident)
+            payload["lastTrip"] = last
+        trips = []
+        for item in payload.get("trips") or []:
+            if not isinstance(item, dict):
+                continue
+            row = dict(item)
+            if (row.get("status") or "") == "active":
+                row.update(ident)
+            trips.append(row)
+        payload["trips"] = trips
+        self.client.publish(self.topic_trips, json.dumps(payload, separators=(",", ":")),
                             qos=int(self.cfg.heartbeat_qos), retain=True)
 
     def _publish_state(self) -> None:

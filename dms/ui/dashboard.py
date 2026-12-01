@@ -15,6 +15,7 @@ Tab cycles ``dms``, ``cms`` (cabin camera, seats, objects) and ``split`` (both v
 
 from __future__ import annotations
 
+import logging
 import math
 import time
 from datetime import datetime
@@ -29,6 +30,8 @@ from PySide6.QtWidgets import QWidget
 
 from .. import alerts as A
 from . import icons
+
+log = logging.getLogger("dms.ui")
 
 W, H = 2576, 1438
 FONT_DIR = Path(__file__).resolve().parent / "fonts"
@@ -70,9 +73,9 @@ LAYOUT = (
     (None, QRectF(1956, 1326, 596, 88)),
 )
 VIDEO_RECT = QRectF(592, 50, 1330, 1118)
-MODES = ("dms", "cms", "split")
+MODES = ("coach", "dms", "cms", "split")
 CMS_LAYOUT = (
-    ("Occupancy", QRectF(24, 50, 542, 320)),
+    ("Trip QR", QRectF(24, 50, 542, 320)),
     ("Seat Map", QRectF(24, 388, 542, 400)),
     ("Objects", QRectF(24, 806, 542, 348)),
     ("Cabin Audio", QRectF(24, 1172, 542, 242)),
@@ -123,8 +126,8 @@ class Dashboard(QWidget):
         self.shared = shared
         self.bus = bus
         self.cfg = cfg
-        self.mode = "dms"
-        self.setWindowTitle("Driver Monitoring System")
+        self.mode = "coach"
+        self.setWindowTitle("Driver coach")
         self.setMinimumSize(960, 536)
         self.resize(1600, 893)
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
@@ -142,7 +145,9 @@ class Dashboard(QWidget):
         self.f_tag = _font(23, QFont.Weight.Medium, self.family)
         self.f_callout = _font(27, QFont.Weight.DemiBold, self.family)
         self.f_alert = _font(30, QFont.Weight.Medium, self.family)
+        self.f_coach = _font(64, QFont.Weight.DemiBold, self.family)
         self._frame_cache: dict = {}
+        self._qr_cache: tuple | None = None
         self._bg_image: QImage | None = None
         self._bg_ts = 0.0
         self._pan_x: float | None = None
@@ -174,8 +179,8 @@ class Dashboard(QWidget):
             return
         self.mode = mode
         self._chrome = None
-        titles = {"dms": "Driver Monitoring System", "cms": "Cabin Monitoring System",
-                  "split": "Driver and Cabin Monitoring"}
+        titles = {"coach": "Driver coach", "dms": "Driver Monitoring System",
+                  "cms": "Cabin Monitoring System", "split": "Driver and Cabin Monitoring"}
         self.setWindowTitle(titles[mode])
         self.update()
 
@@ -201,23 +206,84 @@ class Dashboard(QWidget):
             x += width + 36
         return rects
 
+    def _prompt(self) -> tuple[str, str] | None:
+        """Talk still asks the driver. Watch does not: the guardian's tap starts the cameras."""
+        state = getattr(self.shared, "consent", None)
+        if state is None or not state.talk_request:
+            return None
+        return "talk", state.talk_request
+
+    def _consent_rects(self) -> list[tuple[QRectF, str]]:
+        if self._prompt() is None:
+            return []
+        return [
+            (QRectF(W / 2 - 360, H - 180, 320, 100), "accept"),
+            (QRectF(W / 2 + 40, H - 180, 320, 100), "deny"),
+        ]
+
+    def decide(self, kind: str, decision: str) -> bool:
+        """Record Accept or Deny. The detector keeps running; the post does not block it."""
+        if self.cfg is not None and getattr(self.cfg, "webrtc", None) is not None:
+            if not self._send_consent(kind, decision):
+                return False
+        state = getattr(self.shared, "consent", None)
+        if state is None:
+            return False
+        if kind == "watch":
+            state.watch_request = ""
+            state.live = decision == "accept"
+        else:
+            state.talk_request = ""
+            state.talking = decision == "accept"
+        self.update()
+        return True
+
+    def _send_consent(self, kind: str, decision: str) -> bool:
+        from dms.cloud_api import post_json
+
+        webrtc = self.cfg.webrtc
+        try:
+            post_json(
+                webrtc.api_url.rstrip("/") + f"/v1/devices/{self.cfg.device_id}/consent",
+                {"key": webrtc.device_key, "kind": kind, "decision": decision},
+                float(getattr(webrtc, "timeout_s", 2.0) or 2.0),
+            )
+            return True
+        except Exception:
+            log.warning("cabin consent post failed")
+            return False
+
+    def hit(self, x: float, y: float) -> str:
+        point = QPointF(x, y)
+        prompt = self._prompt()
+        for rect, decision in self._consent_rects():
+            if rect.contains(point) and prompt is not None:
+                self.decide(prompt[0], decision)
+                return f"{prompt[0]}:{decision}"
+        for rect, mode, _text in self._mode_rects():
+            if rect.contains(point):
+                self.set_mode(mode)
+                return f"mode:{mode}"
+        return ""
+
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton:
             point = self._to_design(event.position())
-            for rect, mode, _text in self._mode_rects():
-                if rect.contains(point):
-                    self.set_mode(mode)
-                    event.accept()
-                    return
+            if self.hit(point.x(), point.y()):
+                event.accept()
+                return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
         point = self._to_design(event.position())
         over = any(rect.contains(point) for rect, _mode, _text in self._mode_rects())
+        over = over or any(rect.contains(point) for rect, _decision in self._consent_rects())
         self.setCursor(Qt.CursorShape.PointingHandCursor if over else Qt.CursorShape.ArrowCursor)
         super().mouseMoveEvent(event)
 
     def _layout(self):
+        if self.mode == "coach":
+            return ()
         if self.mode == "cms":
             return CMS_LAYOUT
         if self.mode == "split":
@@ -278,6 +344,59 @@ class Dashboard(QWidget):
         self._text(p, x1, y, label, C.label, self.f_row)
         self._text(p, x2, y, value, color, self.f_value, align="right")
 
+    def _qr_qimage(self, code: str, px: int) -> QImage | None:
+        token = (code, int(px))
+        if self._qr_cache is not None and self._qr_cache[0] == token:
+            return self._qr_cache[1]
+        try:
+            encoder = cv2.QRCodeEncoder.create()
+            bits = encoder.encode(code)
+        except Exception:
+            return None
+        if bits is None or bits.size == 0:
+            return None
+        if bits.ndim == 3:
+            bits = bits[:, :, 0]
+        modules = (bits > 127).astype(np.uint8)
+        # Quiet zone + invert so modules are black on white for phone cameras.
+        padded = np.pad(modules, 2, constant_values=0)
+        gray = np.where(padded > 0, 0, 255).astype(np.uint8)
+        side = max(32, int(px))
+        bgr = cv2.cvtColor(cv2.resize(gray, (side, side), interpolation=cv2.INTER_NEAREST), cv2.COLOR_GRAY2BGR)
+        img = QImage(bgr.data, side, side, int(bgr.strides[0]), QImage.Format.Format_BGR888).copy()
+        self._qr_cache = (token, img)
+        return img
+
+    def _trip_qr_card(self, p: QPainter, r: QRectF, framed: bool = False) -> None:
+        claim = getattr(self.shared, "trip_claim", None)
+        code = str(getattr(claim, "code", "") or "")
+        status = str(getattr(claim, "status", "idle") or "idle")
+        if framed:
+            p.setPen(QPen(C.panel_border, 1.6))
+            p.setBrush(C.panel)
+            p.drawRoundedRect(r, 10, 10)
+        title_y = r.top() + 36
+        self._text(p, r.center().x(), title_y, "Scan to join trip", C.title, self.f_tag, "center",
+                   max_w=r.width() - 24)
+        if not code:
+            waiting = "No open trip" if status in ("waiting", "idle") else "Claim code unavailable"
+            self._text(p, r.center().x(), r.center().y() + 12, waiting, C.dim, self.f_row, "center",
+                       max_w=r.width() - 32)
+            return
+        grouped = " ".join(code[i:i + 4] for i in range(0, len(code), 4)) or code
+        qr_side = min(r.width() - 48, r.height() - 120)
+        img = self._qr_qimage(code, int(max(32, qr_side))) if qr_side >= 64 else None
+        if img is None:
+            self._text(p, r.center().x(), r.center().y() - 8, "Cabin code", C.dim, self.f_row, "center",
+                       max_w=r.width() - 24)
+            self._text(p, r.center().x(), r.center().y() + 36, grouped, C.white, self.f_alert, "center",
+                       max_w=r.width() - 16)
+            return
+        qr_rect = QRectF(r.center().x() - qr_side / 2, r.top() + 52, qr_side, qr_side)
+        p.drawImage(qr_rect, img)
+        self._text(p, r.center().x(), r.bottom() - 22, grouped, C.white, self.f_callout, "center",
+                   max_w=r.width() - 24)
+
     # ------------------------------------------------------------------ paint
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -322,12 +441,24 @@ class Dashboard(QWidget):
 
     def render_dynamic(self, p: QPainter) -> None:
         self._modes(p)
-        if self.mode == "cms":
+        self._consent(p)
+        if self.mode == "coach":
+            self._render_coach(p)
+        elif self.mode == "cms":
             self._render_cms(p)
         elif self.mode == "split":
             self._render_split(p)
         else:
             self._render_dms(p)
+
+    def _render_coach(self, p: QPainter) -> None:
+        alert = self.bus.latest()
+        if alert is None:
+            line, color = "Eyes on the road", C.green
+        else:
+            line, color = alert.description or alert.title, C.amber
+        self._text(p, 80, H / 2, line, color, self.f_coach, max_w=1680)
+        self._trip_qr_card(p, QRectF(1860, 360, 660, 820), framed=True)
 
     def _render_dms(self, p: QPainter) -> None:
         ds = self.shared.driver
@@ -345,6 +476,7 @@ class Dashboard(QWidget):
         self._inference(p, r_inf, ds)
         self._alert(p, r_alert, now)
         self._system(p, r_sys, ds)
+        self._trip_qr_card(p, QRectF(VIDEO_RECT.right() - 268, VIDEO_RECT.bottom() - 308, 248, 288), framed=True)
 
     # ------------------------------------------------------------------ background + video
     def _background(self, p: QPainter, ds) -> None:
@@ -451,20 +583,21 @@ class Dashboard(QWidget):
             self._text(p, tag.left() + 14, tag.top() + 27, line1, C.white, self.f_tag)
             self._text(p, tag.left() + 14, tag.top() + 55, line2, C.white, self.f_tag)
 
-        if ds.phone and ds.phone_box is not None:
+        if ds.phone_box is not None:
             x1, y1, x2, y2 = ds.phone_box
             box = QRectF(m(x1, y1), m(x2, y2)).adjusted(-12, -12, 12, 12)
             p.setPen(QPen(C.red_box, 4))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(box)
+            label = "Phone Detected" if ds.phone else "Phone"
             fm = QFontMetricsF(self.f_tag)
-            tag = QRectF(box.left() - 2, box.top() - 58, fm.horizontalAdvance("Phone Detected") + 76, 56)
+            tag = QRectF(box.left() - 2, box.top() - 58, fm.horizontalAdvance(label) + 76, 56)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(C.red_tag)
             p.drawRoundedRect(tag, 4, 4)
             p.drawRect(QRectF(tag.left(), tag.bottom() - 6, tag.width(), 8))
             icons.phone(p, QRectF(tag.left() + 14, tag.top() + 12, 28, 34), C.white, 2.6)
-            self._text(p, tag.left() + 54, tag.top() + 37, "Phone Detected", C.white, self.f_tag)
+            self._text(p, tag.left() + 54, tag.top() + 37, label, C.white, self.f_tag)
             if face_rect is not None:
                 p.setPen(QPen(QColor(232, 38, 47, 210), 2))
                 p.drawLine(QPointF(tag.right(), tag.top() + 2), QPointF(face_rect.left(), face_rect.bottom() - face_rect.height() * 0.15))
@@ -602,8 +735,16 @@ class Dashboard(QWidget):
         hand_color = {"On Phone": C.red, "Near Ear": C.red, "Near Face": C.amber, "On Wheel": C.green,
                       "Free": C.white, "Not Visible": C.dim}.get(ds.hand_position, C.dim)
         belt_color = {"On": C.green, "Off": C.red}.get(ds.seatbelt, C.dim)
+        if not face:
+            phone_text, phone_color = "--", C.dim
+        elif ds.phone:
+            phone_text, phone_color = "Detected", C.red
+        elif ds.phone_box is not None:
+            phone_text, phone_color = "In view", C.amber
+        else:
+            phone_text, phone_color = "Not Detected", C.green
         rows = [
-            (icons.phone, "Using Phone", *yn(ds.phone)),
+            (icons.phone, "Using Phone", phone_text, phone_color),
             (icons.hand, "Hand Position", ds.hand_position if face else "--", hand_color if face else C.dim),
             (icons.seatbelt, "Seatbelt", ds.seatbelt, belt_color),
             (icons.cigarette, "Smoking", *yn(ds.smoking)),
@@ -857,6 +998,27 @@ class Dashboard(QWidget):
         self._text(p, r.left() + 56, r.top() + 72, text, C.label if mq.enabled else C.dim, self.f_small, max_w=r.width() - 80)
 
     # ------------------------------------------------------------------ modes
+    def _consent(self, p: QPainter) -> None:
+        state = getattr(self.shared, "consent", None)
+        prompt = self._prompt()
+        if state is not None and state.live and prompt is None:
+            self._text(p, W - 28, 78, "LIVE", C.green, self.f_callout, "right")
+        if prompt is None:
+            return
+        kind, name = prompt
+        verb = "watch the cabin" if kind == "watch" else "speak into the cabin"
+        banner = QRectF(W / 2 - 520, H - 300, 1040, 90)
+        p.setPen(Qt.PenStyle.NoPen)
+        p.setBrush(QColor(20, 24, 32, 230))
+        p.drawRoundedRect(banner, 16, 16)
+        self._text(p, banner.center().x(), banner.center().y() + 10, f"{name} wants to {verb}", C.white, self.f_callout, "center")
+        for rect, decision in self._consent_rects():
+            color = C.green if decision == "accept" else C.red
+            p.setPen(QPen(color, 2))
+            p.setBrush(QColor(color.red(), color.green(), color.blue(), 40))
+            p.drawRoundedRect(rect, 14, 14)
+            self._text(p, rect.center().x(), rect.center().y() + 10, decision.upper(), color, self.f_callout, "center")
+
     def _modes(self, p: QPainter) -> None:
         for rect, mode, text in self._mode_rects():
             active = mode == self.mode
@@ -894,6 +1056,7 @@ class Dashboard(QWidget):
         self._alert(p, r_ca, now, channel="cms")
         self._audio(p, r_audio)
         self._system(p, r_sys, self.shared.driver, extra=f"cabin {cabin.fps:.0f} FPS")
+        self._trip_qr_card(p, QRectF(r_cab.right() - 248, r_cab.bottom() - 288, 228, 268), framed=True)
 
     def _cover(self, p: QPainter, key: str, frame, stamp, rect: QRectF):
         if frame is None:
@@ -957,19 +1120,8 @@ class Dashboard(QWidget):
             self._text(p, banner.center().x(), banner.top() + 36, "CHILD PRESENT", C.white, self.f_callout, "center")
         p.restore()
 
-    def _occupancy(self, p: QPainter, r: QRectF, cabin) -> None:
-        x1, x2 = r.left() + 34, r.right() - 34
-        if not cabin.connected and cabin.frame is None:
-            self._text(p, x1, r.top() + 110, "Cabin camera off", C.dim, self.f_row)
-            return
-        y = r.top() + 100
-        if not cabin.seats:
-            self._row(p, x1, x2, y, "Occupants", str(cabin.occupants), C.white)
-            return
-        for seat in cabin.seats:
-            color = {"adult": C.green, "child": C.amber, "unknown": C.blue, "empty": C.dim}.get(seat.occupant, C.dim)
-            self._row(p, x1, x2, y, seat.name.replace("_", " ").title(), seat.occupant.title(), color)
-            y += 48
+    def _occupancy(self, p: QPainter, r: QRectF, _cabin) -> None:
+        self._trip_qr_card(p, r.adjusted(8, 48, -8, -8), framed=False)
 
     def _seat_map(self, p: QPainter, r: QRectF, cabin) -> None:
         by_name = {s.name: s for s in cabin.seats}

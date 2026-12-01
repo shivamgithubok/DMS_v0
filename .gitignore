@@ -1,3 +1,7 @@
+# This repo is the Jetson device tree. Clone it, run ./setup_jetson.sh, and the
+# board fills in models, engines, the venv, and local config. Everything below
+# stays on the development machine or is created on the Jetson.
+
 # Python
 __pycache__/
 *.py[cod]
@@ -10,8 +14,10 @@ htmlcov/
 .venv/
 venv/
 
-# Device-local config and secrets. Other Jetsons copy the example files.
+# Device-local config and secrets. Copy the *.example files on each Jetson.
 config/dms.yaml
+config/device-binding.json
+config/device-media.env
 .env
 .env.*
 !.env.example
@@ -20,33 +26,44 @@ deploy/**/.env
 *.pem
 *.key
 
-# Runtime data. Source of truth is config/ plus tools/enroll_driver.py.
-data/*
+# Runtime data written by the DMS.
+data/
+data.db
+*.db
 *.log
 *.lock
 *.sqlite
 *.sqlite3
 *.sqlite3-*
 
-# Models and engines are downloaded or built on each Jetson.
+# Weights and engines. setup_jetson.sh downloads and builds these per board.
 models/*
 !models/README.md
+*.engine
+*.engine.log
 third_party/
 
 # Local camera recordings used as stand-in sources.
 videos/
+assets/
 *.mp4
 *.avi
 *.mov
 *.mkv
 
-# Not needed to run DMS on another device (stay on this machine / the VPS).
+# Not part of bringing up another Jetson.
+# cloud/ and deploy/vps/ live on the VPS. perf/ is a local benchmark.
+# tests/, the CI workflow, and the long write-ups stay on this machine.
 cloud/
+perf/
 tests/
 docs/
-assets/
+.github/
 deploy/vps/
 deploy/emqx/
+HISTORY.md
+PRODUCT_GUIDE.md
+WEBRTC.md
 
 # Editors and OS
 .idea/
@@ -56,5 +73,8 @@ deploy/emqx/
 .DS_Store
 Thumbs.db
 
-# Archives and local copies
+# Archives
 *.zip
+*.tar
+*.tar.gz
+*.tgz

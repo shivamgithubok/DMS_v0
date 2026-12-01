@@ -106,7 +106,7 @@ cms:
   adult_face_ratio: 0.18
   child_hold_s: 3.0
   object_hold_s: 2.0
-  occupancy_hold_s: 1.0
+  occupancy_hold_s: 3.0
   topic_prefix: cms
   seats:
     - name: front_passenger

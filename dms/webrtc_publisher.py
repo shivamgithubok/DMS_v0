@@ -19,7 +19,7 @@ import cv2
 import numpy as np
 
 from .cloud_api import post_json
-from .state import WebRtcState
+from .state import ConsentState, WebRtcState
 
 log = logging.getLogger("dms.webrtc")
 
@@ -101,6 +101,15 @@ class WebRtcPublisher(threading.Thread):
     def stop(self) -> None:
         self._halt.set()
 
+    def _note_consent(self, token: dict) -> None:
+        talk = token.get("talkRequest") or {}
+        self.shared.consent = ConsentState(
+            watch_request="",
+            talk_request=str(talk.get("name") or ""),
+            live=bool(token.get("publish")),
+            talking=bool(token.get("talk")),
+        )
+
     def _publish_state(self, **changes) -> None:
         current = getattr(self.shared, "webrtc", WebRtcState())
         values = {k: getattr(current, k) for k in current.__dataclass_fields__}
@@ -158,6 +167,7 @@ class WebRtcPublisher(threading.Thread):
                 url = str(token_body.get("url") or "")
                 mode = token_body.get("mode") or "dummy"
                 streaming = wants_stream(token_body)
+                self._note_consent(token_body)
                 self._publish_state(
                     status="online",
                     mode=mode,
@@ -270,8 +280,8 @@ class WebRtcPublisher(threading.Thread):
             opts.simulcast = False
         return opts
 
-    async def _session_sidework(self, stopped: asyncio.Event) -> None:
-        """Refresh the publisher token. JPEG stills stay off while the tracks are live."""
+    async def _session_sidework(self, stopped: asyncio.Event, room_name: str) -> None:
+        """Refresh the publisher token. Leave when Watch ends or the trip room changes."""
         while not self._halt.is_set() and not stopped.is_set():
             try:
                 fresh = await asyncio.to_thread(
@@ -282,8 +292,8 @@ class WebRtcPublisher(threading.Thread):
             except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
                 log.warning("token refresh failed: %s", exc)
             else:
-                if not wants_stream(fresh):
-                    log.info("guardian stopped watching, leaving LiveKit")
+                if not wants_stream(fresh) or str(fresh.get("room") or "") != room_name:
+                    log.info("leaving LiveKit room %s", room_name)
                     stopped.set()
                     return
             try:
@@ -310,7 +320,7 @@ class WebRtcPublisher(threading.Thread):
             audio_source = rtc.AudioSource(AUDIO_RATE, 1)
             audio = rtc.LocalAudioTrack.create_audio_track("cabin", audio_source)
             await room.local_participant.publish_track(audio, rtc.TrackPublishOptions(source=rtc.TrackSource.SOURCE_MICROPHONE))
-            side = asyncio.create_task(self._session_sidework(stopped))
+            side = asyncio.create_task(self._session_sidework(stopped, str(info.get("room") or "")))
             started = time.monotonic()
             next_at = started
             frame_s = 1.0 / STREAM_FPS

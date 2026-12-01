@@ -155,6 +155,12 @@ class System:
             history = TripHistory(cfg, self.shared, self.bus)
             history.start()
             self.workers.append(history)
+        if cfg.webrtc.api_url and cfg.device_id:
+            from dms.trip_claim import TripClaimPoller
+
+            claim = TripClaimPoller(cfg, self.shared)
+            claim.start()
+            self.workers.append(claim)
         if cfg.mqtt.enabled:
             from dms.mqtt_publisher import MqttPublisher
 
@@ -202,7 +208,7 @@ class System:
             taken = GuardianRecorder(cfg, self.capture, audio=self.audio)
             taken.start()
             self.workers.append(taken)
-            voice = TalkPlayer(cfg)
+            voice = TalkPlayer(cfg, self.shared)
             voice.start()
             self.workers.append(voice)
         supervisor = threading.Thread(target=self._supervise, name="supervisor", daemon=True)
@@ -221,6 +227,7 @@ class System:
             "pipeline_ms": round(ds.pipeline_ms, 1),
             "driver_present": ds.face_found,
             "driver_id": ds.identity.driver_id if ds.identity.known else None,
+            "known": bool(ds.identity.known) and ds.identity.driver_id not in {"", "----"},
             "cameras": {name: {"connected": cam.stats.connected, "source": cam.source,
                                "requested": cam.requested or cam.source, "backend": cam.stats.backend,
                                "fps": round(cam.stats.fps, 1), "error": cam.stats.error[:200]}

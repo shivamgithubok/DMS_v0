@@ -130,8 +130,10 @@ def palm_anchors() -> np.ndarray:
 class HandDetector:
     size = 192
 
-    def __init__(self, onnx_path, engine_path=None, score_threshold: float = 0.5) -> None:
-        self.session = create_session(onnx_path, engine_path, threads=1)
+    def __init__(self, onnx_path, engine_path=None, score_threshold: float = 0.5,
+                 allow_trt: bool = True, allow_cuda: bool = True) -> None:
+        self.session = create_session(onnx_path, engine_path, threads=1, allow_trt=allow_trt,
+                                      allow_cuda=allow_cuda)
         self.score_threshold = score_threshold
         self.anchors = palm_anchors()
         self.input = self.session.inputs[0]

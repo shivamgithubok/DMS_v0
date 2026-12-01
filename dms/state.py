@@ -187,6 +187,30 @@ class WebRtcState:
 
 
 @dataclass
+class ConsentState:
+    """What the cabin is being asked, and whether a watch or talk is live."""
+
+    watch_request: str = ""
+    talk_request: str = ""
+    live: bool = False
+    talking: bool = False
+
+
+@dataclass
+class CabinApi:
+    """Just enough for the dashboard process to post Accept or Deny."""
+
+    device_id: str = ""
+    api_url: str = ""
+    device_key: str = ""
+    timeout_s: float = 2.0
+
+    @property
+    def webrtc(self):
+        return self
+
+
+@dataclass
 class GpsState:
     """Current vehicle position. ``fix`` is none, fixed (the configured point), or live."""
 
@@ -207,6 +231,17 @@ class GpsState:
             "lon": None if self.lon is None else round(float(self.lon), 6),
             "at": self.at or None,
         }
+
+
+@dataclass
+class TripClaimState:
+    """Cabin QR payload from GET /v1/devices/{id}/trip-claim."""
+
+    code: str = ""
+    trip_id: str = ""
+    ride_id: str = ""
+    started_at: int = 0
+    status: str = "idle"  # idle | ready | waiting | error
 
 
 @dataclass
@@ -231,7 +266,9 @@ class SharedState:
         self.audio = AudioState()
         self.mqtt = MqttState()
         self.webrtc = WebRtcState()
+        self.consent = ConsentState()
         self.gps = GpsState()
+        self.trip_claim = TripClaimState()
         self.history = None  # latest trip list for Guardian; rows stay in history.sqlite3
         self.system = None  # telemetry.SystemStats
         self.hardware = ""
