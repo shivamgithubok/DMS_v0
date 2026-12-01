@@ -32,6 +32,7 @@ import numpy as np
 
 from . import alerts as A
 from .config import data_path, model_path
+from .vlm_worker import vlm_confirms
 from .driver_id import DriverIdentifier, DriverRoster
 from .face import (FaceDetector, HeadPose, MeshTopology, create_landmarker, eye_aspect_ratio, eye_crop,
                    geometric_yaw, iris_ratio)
@@ -117,11 +118,17 @@ class DriverModel:
             h.clear()
 
 
-# A phone box must sit mostly inside the driver's reach, and either a hand must cover
-# part of that box or the box must sit in an ear zone. The activity head never creates a box.
+# A phone box must sit mostly inside the driver's reach. A handset in the hand needs a
+# hand on the box. A call needs the box on an ear and a hand on that same ear. A box
+# larger than a handset (a board, a tablet) never counts. The activity head never creates a box.
 _PHONE_IN_REACH = 0.5
 _PHONE_IN_HAND = 0.2
 _PHONE_AT_EAR = 0.3
+_PHONE_SCORE_MIN = 0.55
+_DRINK_SCORE_MIN = 0.55
+# A handset held close to the lens can exceed the face. A board still fails both caps.
+_PHONE_MAX_AREA = 2.0
+_PHONE_MAX_SIDE = 2.2
 _HAND_AT_MOUTH = 0.3
 # Share of the last minute the eyes were measured closed. Normal blinking stays under this.
 _PERCLOS_ALERT = 0.15
@@ -144,36 +151,89 @@ def ear_zones(face) -> tuple:
             (x2 - 0.2 * fw, y1 + 0.1 * fh, x2 + 0.7 * fw, y2 + 0.35 * fh))
 
 
+def _box_area(box) -> float:
+    return max(0.0, box[2] - box[0]) * max(0.0, box[3] - box[1])
+
+
+def handset_size(box, face) -> bool:
+    """True when the box is small enough to be a phone in front of this face."""
+    bw = max(0.0, box[2] - box[0])
+    bh = max(0.0, box[3] - box[1])
+    fw = max(1.0, face[2] - face[0])
+    fh = max(1.0, face[3] - face[1])
+    if _box_area(box) > _PHONE_MAX_AREA * fw * fh:
+        return False
+    return max(bw, bh) <= _PHONE_MAX_SIDE * max(fw, fh)
+
+
+def scene_call(face, hands, vlm_phone: bool):
+    """A handset the box detector missed. Only when the vision model already says it is a phone.
+
+    Returns the hand beside the face, or a box on the cheek, so the screen can draw it.
+    A hand in the lap is not used. ``vlm_phone`` false returns nothing.
+    """
+    if not vlm_phone or not face:
+        return None
+    x1, y1, x2, y2 = face
+    fw, fh = max(1.0, x2 - x1), max(1.0, y2 - y1)
+    beside = []
+    for hand in hands or []:
+        hx1, hy1, hx2, hy2 = hand[:4]
+        hcx, hcy = (hx1 + hx2) / 2.0, (hy1 + hy2) / 2.0
+        if hcy > y2 + 1.2 * fh:
+            continue
+        if hcx < x1 + 0.25 * fw or hcx > x2 - 0.25 * fw:
+            beside.append(hand[:4])
+    if beside:
+        return max(beside, key=lambda box: (box[2] - box[0]) * (box[3] - box[1]))
+    return (x2 - 0.05 * fw, y1 + 0.15 * fh, x2 + 0.55 * fw, y1 + 0.95 * fh)
+
+
+def _call_at_ear(phone_box, face, hands) -> bool:
+    """The box sits on an ear and a hand is on that same ear."""
+    for zone in ear_zones(face):
+        if overlap(phone_box, zone) <= _PHONE_AT_EAR:
+            continue
+        if any(overlap(hand[:4], zone) > _PHONE_IN_HAND for hand in hands):
+            return True
+    return False
+
+
 def assess_phone(face, objects, hands, activity_phone: float,
                  detector_threshold: float, model_threshold: float):
     """Return (using, confidence, box, reason).
 
-    Using a phone requires a detector box inside the driver's reach, plus a hand on
-    that box or the box at the ear. ``activity_phone`` can raise confidence once a box
-    is confirmed. A hand at the ear, or a high activity score, does not create a phone.
-    ``reason`` is ``ok``, ``no_face``, ``no_box``, or ``not_in_hand``.
+    A handset in reach, no bigger than a phone, with a hand on it or held to the ear.
+    ``activity_phone`` can raise confidence once a box is confirmed. A hand at the ear,
+    or a high activity score, does not create a phone. ``reason`` is ``ok``, ``call``,
+    ``no_face``, ``no_box``, ``too_big``, or ``not_in_hand``.
     """
     if not face:
         return False, 0.0, None, "no_face"
+    floor = max(float(detector_threshold), _PHONE_SCORE_MIN)
     reach = driver_reach(face)
-    phone_box, phone_score = None, 0.0
+    fitting = []
+    saw_big = False
     for box, score, cls in objects:
-        if cls != COCO_PHONE or score < detector_threshold or score <= phone_score:
+        if cls != COCO_PHONE or score < floor:
             continue
         if overlap(box, reach) < _PHONE_IN_REACH:
             continue
-        phone_box, phone_score = box, float(score)
-    if phone_box is None:
-        return False, 0.0, None, "no_box"
-    zones = ear_zones(face)
-    at_ear = any(overlap(phone_box, zone) > _PHONE_AT_EAR for zone in zones)
+        if not handset_size(box, face):
+            saw_big = True
+            continue
+        fitting.append((box, float(score)))
+    if not fitting:
+        return False, 0.0, None, "too_big" if saw_big else "no_box"
+    phone_box, phone_score = max(fitting, key=lambda item: item[1])
     in_hand = any(overlap(phone_box, hand[:4]) > _PHONE_IN_HAND for hand in hands)
-    if not (at_ear or in_hand):
+    calling = _call_at_ear(phone_box, face, hands)
+    if not (in_hand or calling):
         return False, 0.0, None, "not_in_hand"
     confidence = phone_score
     if activity_phone >= model_threshold:
         confidence = max(confidence, float(activity_phone))
-    return True, float(min(1.0, confidence)), phone_box, "ok"
+    return True, float(min(1.0, confidence)), phone_box, "call" if calling and not in_hand else "ok"
 
 
 def mouth_zone(face) -> tuple:
@@ -238,11 +298,12 @@ def assess_drink(face, objects, hands, activity_drink: float,
     """Return (drinking, confidence, reason). A cup score or the activity head cannot create it alone."""
     if not face:
         return False, 0.0, "no_face"
+    floor = max(float(detector_threshold), _DRINK_SCORE_MIN)
     reach = driver_reach(face)
     mouth = mouth_zone(face)
     box, score = None, 0.0
     for candidate, candidate_score, cls in objects:
-        if cls not in DRINK_CLASSES or candidate_score < detector_threshold or candidate_score <= score:
+        if cls not in DRINK_CLASSES or candidate_score < floor or candidate_score <= score:
             continue
         if overlap(candidate, reach) < _PHONE_IN_REACH or overlap(candidate, mouth) <= 0.2:
             continue
@@ -389,6 +450,7 @@ class ObjectWorker(threading.Thread):
         self.objects: list = []
         self.hands: list = []
         self.ts = 0.0  # capture timestamp of the frame the boxes belong to
+        self.published = 0.0  # when this result was finished, not when the frame was captured
         self._ready = False
         self.timer = Timer()
 
@@ -426,6 +488,7 @@ class ObjectWorker(threading.Thread):
                     objects, hands = [], []
             with self._cond:
                 self.objects, self.hands, self.ts = list(objects), list(hands), ts
+                self.published = time.monotonic()
                 self._ready = True
             rest = self.period - (time.monotonic() - started)
             if rest > 0:
@@ -447,8 +510,12 @@ class DriverMonitor(threading.Thread):
         self.face_detector = FaceDetector(model_path(rt.face_detector), rt.face_detector_input)
         self.landmarker = create_landmarker(rt.landmarks, model_path(rt.lbf_model), model_path(rt.face_landmarker_task))
         self.model = DriverModel(model_path(rt.driver_model), model_path(rt.driver_model_onnx), rt.smooth_window)
-        self.phone_detector = self._optional(PhoneDetector, rt.phone_detector, score_threshold=rt.phone_detector_threshold)
-        self.hand_detector = self._optional(HandDetector, rt.hand_detector)
+        # This board's ONNX Runtime CUDA build has no kernel for the GPU. TensorRT
+        # still runs when an engine is present. CUDA is skipped so a missing kernel
+        # cannot abort the detector.
+        self.phone_detector = self._optional(
+            PhoneDetector, rt.phone_detector, score_threshold=rt.phone_detector_threshold, allow_cuda=False)
+        self.hand_detector = self._optional(HandDetector, rt.hand_detector, allow_cuda=False)
         self.object_worker = None
         if self.phone_detector or self.hand_detector:
             hz = float(rt.object_detector_hz)
@@ -482,6 +549,10 @@ class DriverMonitor(threading.Thread):
         self._phone_why = ""
         self._drink_why = ""
         self._smoke_why = ""
+        self._phone_geo = False
+        self._phone_box = None
+        self._phone_conf = 0.0
+        self._smoke_geo = False
         self.ear_history: deque = deque(maxlen=900)  # ~30 s of open-eye EAR samples
         self.eye_closure: deque = deque(maxlen=1800)  # ~60 s of measured open/closed eyes
         self._drink_conf = 0.0
@@ -753,14 +824,20 @@ class DriverMonitor(threading.Thread):
         objects, hands = [], []
         if worker is not None:
             worker.submit(image, now)
-            objects, hands, seen, ready = worker.snapshot()
-            if not ready or now - seen >= rt.object_hold_s:
+            objects, hands, _seen, ready = worker.snapshot()
+            # Age the result from when it finished. A slow detector used to expire its own box
+            # before the screen ever saw it, because the frame timestamp was already older than the hold.
+            if not ready or time.monotonic() - worker.published >= rt.object_hold_s:
                 objects, hands = [], []
         ds.hands = hands
 
         face = ds.face_bbox
         self._drink_conf = 0.0
         self._smoke_conf = 0.0
+        self._phone_geo = False
+        self._phone_box = None
+        self._phone_conf = 0.0
+        self._smoke_geo = False
         self._phone_why = self._drink_why = self._smoke_why = "no_face"
         if face:
             y2 = face[3]
@@ -769,12 +846,12 @@ class DriverMonitor(threading.Thread):
             hand_at_ear = any(overlap(hb[:4], zone) > 0.3 for hb in hands for zone in zones)
             hand_on_face = any(overlap(hb[:4], face) > 0.3 for hb in hands)
             p_model = self.model.p(self._last_preds, "activity", "Phone Use") if self._last_preds else 0.0
-            ds.phone, ds.phone_conf, phone_box, self._phone_why = assess_phone(
+            self._phone_geo, self._phone_conf, self._phone_box, self._phone_why = assess_phone(
                 face, objects, hands, p_model, rt.phone_detector_threshold, rt.phone_model_threshold)
-            ds.phone_box = phone_box
-            if ds.phone:
-                ds.hand_position = "On Phone"
-            elif hand_at_ear:
+            ds.phone = False
+            ds.phone_box = None
+            ds.phone_conf = 0.0
+            if hand_at_ear:
                 ds.hand_position = "Near Ear"
             elif hand_on_face:
                 ds.hand_position = "Near Face"
@@ -787,8 +864,9 @@ class DriverMonitor(threading.Thread):
             drink_activity = ds.activity_conf if ds.activity == "Drinking" else 0.0
             ds.drinking, self._drink_conf, self._drink_why = assess_drink(
                 face, objects, hands, drink_activity, rt.phone_detector_threshold, rt.activity_threshold)
-            ds.smoking, self._smoke_conf, self._smoke_why = assess_smoke(
+            self._smoke_geo, self._smoke_conf, self._smoke_why = assess_smoke(
                 face, hands, ds.activity, ds.activity_conf, rt.activity_threshold)
+            ds.smoking = False
 
     _last_preds = None
 
@@ -816,10 +894,18 @@ class DriverMonitor(threading.Thread):
         H["head_turned"].update(face and ds.yaw is not None and abs(ds.yaw) > rt.yaw_threshold_deg, now)
         H["gaze_away"].update(face and ds.gaze_away and ds.gaze in ("Left", "Right", "Up"), now)
         H["looking_down"].update(face and ds.gaze == "Down", now)
-        H["phone"].update(face and ds.phone, now)
+        if face and not self._phone_geo and vlm_confirms(self.shared.vlm, "phone"):
+            # The phone detector misses a handset held to the ear. The vision model saw it.
+            call_box = scene_call(ds.face_bbox, ds.hands, True)
+            if call_box is not None:
+                self._phone_geo = True
+                self._phone_box = call_box
+                self._phone_conf = max(self._phone_conf, 0.7)
+                self._phone_why = "call"
+        H["phone"].update(face and self._phone_geo, now)
         closure = perclos(self.eye_closure, now)
         H["drowsy"].update(face and drowsy_evidence(closure, ds.yawning, ds.drowsy), now)
-        H["smoking"].update(face and ds.smoking, now)
+        H["smoking"].update(face and self._smoke_geo, now)
         H["drinking"].update(face and ds.drinking, now)
         H["seatbelt_off"].update(ds.seatbelt == "Off", now)
         blocked = view_blocked(image)
@@ -829,7 +915,7 @@ class DriverMonitor(threading.Thread):
         ds.head_turned_s = H["head_turned"].held(now)
         votes = len(self.seatbelt.votes) if self.seatbelt is not None else 0
         self.trace.change("seatbelt", ds.seatbelt, "seatbelt %s votes=%d", ds.seatbelt, votes, level=logging.INFO)
-        self.trace.change("phone", self._phone_why, "phone evidence %s conf=%.2f", self._phone_why, ds.phone_conf)
+        self.trace.change("phone", self._phone_why, "phone evidence %s conf=%.2f", self._phone_why, self._phone_conf)
         self.trace.change("drink", self._drink_why, "drink evidence %s conf=%.2f", self._drink_why, self._drink_conf)
         self.trace.change("smoke", self._smoke_why, "smoke evidence %s conf=%.2f", self._smoke_why, self._smoke_conf)
         self.trace.rise("head_turned", H["head_turned"].fired(now),
@@ -838,8 +924,17 @@ class DriverMonitor(threading.Thread):
         self.trace.rise("view_blocked", bool(blocked and not face),
                         "flat black or white frame; driver-absent timer paused")
 
+        phone_ready = H["phone"].fired(now) and vlm_confirms(self.shared.vlm, "phone")
+        ds.phone = phone_ready
+        # The box is the detector's handset. The alert still waits for the hold and the vision model.
+        ds.phone_box = self._phone_box
+        ds.phone_conf = self._phone_conf if self._phone_box is not None else 0.0
+        if phone_ready:
+            ds.hand_position = "On Phone"
+        smoke_ready = H["smoking"].fired(now) and vlm_confirms(self.shared.vlm, "smoke")
+        ds.smoking = smoke_ready
         chosen = choose_distraction(
-            H["eyes_closed"].fired(now), H["phone"].fired(now),
+            H["eyes_closed"].fired(now), phone_ready,
             H["looking_down"].fired(now), H["gaze_away"].fired(now))
         texts = {
             "eyes_closed": (1.0 - (ds.ear / ds.ear_threshold if ds.ear else 0.0) * 0.5,
@@ -855,33 +950,34 @@ class DriverMonitor(threading.Thread):
         self.trace.change("perclos", closure_txt, "perclos %s", closure_txt)
         if chosen:
             conf, text = texts[chosen]
-            self._emit(A.DISTRACTION, chosen, conf, text, ds, image)
+            self._episode(A.DISTRACTION, chosen, True, conf, text, ds, image)
+        else:
+            self._episode(A.DISTRACTION, "", False, 0.0, "", ds, image)
 
-        if H["drowsy"].fired(now):
-            if closure is not None and closure >= _PERCLOS_ALERT:
-                drowsy_text = f"Eyes closed {closure:.0%} of the last minute"
-                drowsy_conf = min(1.0, 0.5 + closure)
-            else:
-                drowsy_text = "Repeated yawning with drowsiness signs"
-                drowsy_conf = self.model.p(self._last_preds, "drowsiness", "Drowsy") if self._last_preds else 0.7
-            self._emit(A.DROWSINESS, "drowsy", drowsy_conf, drowsy_text, ds, image)
-        if H["smoking"].fired(now):
-            self._emit(A.SMOKING, "cigarette", self._smoke_conf, "Smoking while driving", ds, image)
-        if H["drinking"].fired(now):
-            self._emit(A.DRINKING, "drinking", self._drink_conf, "Drinking while driving", ds, image)
-        if H["seatbelt_off"].fired(now):
-            self._emit(A.SEATBELT_OFF, "seatbelt", 0.7, "Seatbelt not detected", ds, image, cooldown=60.0)
-        if H["camera_blocked"].fired(now) and self.camera.stats.connected:
-            self._emit(A.CAMERA_BLOCKED, "covered", 0.9, "Camera covered", ds, image, cooldown=30.0)
-        elif H["no_face"].fired(now) and self.camera.stats.connected:
-            self._emit(A.DRIVER_ABSENT, "no_face", 0.9, "Driver face not visible", ds, image, cooldown=30.0)
+        drowsy_on = H["drowsy"].fired(now)
+        if drowsy_on and closure is not None and closure >= _PERCLOS_ALERT:
+            drowsy_text = f"Eyes closed {closure:.0%} of the last minute"
+            drowsy_conf = min(1.0, 0.5 + closure)
+        elif drowsy_on:
+            drowsy_text = "Repeated yawning with drowsiness signs"
+            drowsy_conf = self.model.p(self._last_preds, "drowsiness", "Drowsy") if self._last_preds else 0.7
+        else:
+            drowsy_text, drowsy_conf = "", 0.0
+        self._episode(A.DROWSINESS, "drowsy", drowsy_on, drowsy_conf, drowsy_text, ds, image)
+        self._episode(A.SMOKING, "cigarette", smoke_ready, self._smoke_conf, "Smoking while driving", ds, image)
+        self._episode(A.DRINKING, "drinking", H["drinking"].fired(now), self._drink_conf, "Drinking while driving", ds, image)
+        self._episode(A.SEATBELT_OFF, "seatbelt", H["seatbelt_off"].fired(now), 0.7, "Seatbelt not detected", ds, image)
+        covered = H["camera_blocked"].fired(now) and self.camera.stats.connected
+        missing = H["no_face"].fired(now) and self.camera.stats.connected and not covered
+        self._episode(A.CAMERA_BLOCKED, "covered", covered, 0.9, "Camera covered", ds, image)
+        self._episode(A.DRIVER_ABSENT, "no_face", missing, 0.9, "Driver face not visible", ds, image)
 
         if ds.distracted and chosen != "eyes_closed":
             ds.overlay_alert = "DISTRACTION DETECTED"
         elif (H["drowsy"].fired(now) or chosen == "eyes_closed"
               or (H["eyes_closed"].active and ds.eyes_closed_s > 1.0)):
             ds.overlay_alert = "DROWSINESS DETECTED"
-        elif H["smoking"].fired(now):
+        elif ds.smoking:
             ds.overlay_alert = "SMOKING DETECTED"
         elif H["drinking"].fired(now):
             ds.overlay_alert = "DRINKING DETECTED"
@@ -892,19 +988,14 @@ class DriverMonitor(threading.Thread):
         else:
             ds.overlay_alert = ""
 
-    def _emit(self, kind: str, reason: str, conf: float, text: str, ds: DriverState, image, cooldown=None) -> None:
+    def _episode(self, kind: str, reason: str, active: bool, conf: float, text: str, ds: DriverState, image) -> None:
         alert = A.Alert(type=kind, category=A.VISION, confidence=float(np.clip(conf, 0.0, 1.0)),
                         description=text, reason=reason,
                         extra={"yaw": _r(ds.yaw), "pitch": _r(ds.pitch), "ear": _r(ds.ear, 3),
                                "gaze": ds.gaze, "driver_id": ds.identity.driver_id if ds.identity.known else None})
-        cooldown = self.rt.alert_cooldown_s if cooldown is None else cooldown
-        # reserve the cooldown slot first so we only write snapshots for alerts that go out
-        if self.snapshots is not None and self._would_emit(alert, cooldown):
+        if active and self.snapshots is not None and self.bus.opening("dms", kind, reason=reason):
             alert.snapshot_path = self.snapshots.save(image, ds, alert)
-        self.bus.emit(alert, cooldown_s=cooldown)
-
-    def _would_emit(self, alert: A.Alert, cooldown: float) -> bool:
-        return self.bus.accepts(alert.type, alert.reason, cooldown)
+        self.bus.episode(alert, active, quiet_s=A.VISION_QUIET_S)
 
 
 def _r(value, digits: int = 1):

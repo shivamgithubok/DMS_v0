@@ -60,6 +60,7 @@ class StatePublisher(threading.Thread):
         return {"driver": driver, "passenger": cabin, "vlm": s.vlm, "audio": s.audio, "mqtt": s.mqtt,
                 "gps": s.gps, "system": s.system, "hardware": s.hardware, "device_id": s.device_id,
                 "trip_claim": getattr(s, "trip_claim", None),
+                "consent": s.consent,
                 "alerts": self.bus.recent(12)}
 
     def run(self) -> None:
@@ -67,11 +68,13 @@ class StatePublisher(threading.Thread):
         while not self._halt.wait(self.period):
             cabin = self.shared.passenger
             gps = self.shared.gps
+            consent = self.shared.consent
             seq = (self.shared.driver.seq, self.shared.vlm.calls, self.shared.audio.level_dbfs,
                    len(self.bus.history), self.shared.mqtt.acked, cabin.frame_ts, cabin.occupants,
                    cabin.child_present, len(cabin.objects), gps.fix, gps.lat, gps.lon,
                    getattr(self.shared.trip_claim, "code", ""),
-                   getattr(self.shared.trip_claim, "status", ""))
+                   getattr(self.shared.trip_claim, "status", ""),
+                   consent.watch_request, consent.talk_request, consent.live, consent.talking)
             if seq == last_seq:
                 continue
             last_seq = seq
@@ -85,7 +88,7 @@ class _StateView:
     """UI side: same attributes the Dashboard reads from SharedState."""
 
     def __init__(self) -> None:
-        from ..state import AudioState, DriverState, GpsState, MqttState, PassengerState, TripClaimState, VlmState
+        from ..state import AudioState, ConsentState, DriverState, GpsState, MqttState, PassengerState, TripClaimState, VlmState
 
         self.driver = DriverState()
         self.passenger = PassengerState()
@@ -97,6 +100,7 @@ class _StateView:
         self.hardware = ""
         self.device_id = ""
         self.trip_claim = TripClaimState()
+        self.consent = ConsentState()
         self.alerts: list = []
 
     def apply(self, snap: dict) -> None:
@@ -128,7 +132,7 @@ class _BusView:
 
 
 def run_ui(in_queue, stop_event, fps: int, fullscreen: bool, snapshot: str | None,
-           log_level: str, log_path: str | None = None) -> int:
+           log_level: str, log_path: str | None = None, cabin_api=None) -> int:
     """Entry point of the HMI process."""
     from dms.logutil import configure_logging
 
@@ -142,7 +146,7 @@ def run_ui(in_queue, stop_event, fps: int, fullscreen: bool, snapshot: str | Non
     app = QApplication(["dms-dashboard"])
     app.setApplicationName("Driver Monitoring System")
     view = _StateView()
-    window = Dashboard(view, _BusView(view), fps=fps)
+    window = Dashboard(view, _BusView(view), cfg=cabin_api, fps=fps)
 
     def pump() -> None:
         latest = None
@@ -177,9 +181,18 @@ def start_ui_process(cfg, shared, bus, snapshot: str | None = None):
     stop_event = ctx.Event()
     from dms.logutil import log_file
 
+    from dms.state import CabinApi
+
+    webrtc = cfg.webrtc
+    cabin_api = CabinApi(
+        device_id=str(cfg.device_id or ""),
+        api_url=str(webrtc.api_url or ""),
+        device_key=str(webrtc.device_key or ""),
+        timeout_s=float(webrtc.timeout_s or 2.0),
+    )
     proc = ctx.Process(target=run_ui, name="dms-dashboard",
                        args=(q, stop_event, int(cfg.ui.fps), bool(cfg.ui.fullscreen), snapshot,
-                             str(cfg.log_level).upper(), str(log_file(cfg, ui=True))))
+                             str(cfg.log_level).upper(), str(log_file(cfg, ui=True)), cabin_api))
     proc.start()
     publisher = StatePublisher(shared, bus, q, cfg.ui.fps)
     publisher.start()

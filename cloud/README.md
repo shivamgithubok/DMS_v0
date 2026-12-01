@@ -92,7 +92,7 @@ https://vms-api-XXXX.onrender.com/health
 
 You want `"mqtt": {"connected": true}`. The health body no longer includes the broker host. If connected is false, the VPS firewall is blocking Render → 1883, or the password is wrong.
 
-On that service set `GUARDIAN_AUTH_REQUIRED=1`, `GUARDIAN_REQUIRE_DEVICE_KEY=1`, `SEED_DEMO=0`, plus `GUARDIAN_API_KEY`, `GUARDIAN_SESSION_SECRET`, `MEDIA_DEVICE_KEY`, `CORS_ORIGINS`, `MSG91_AUTHKEY`, and `MSG91_TEMPLATE_ID` (DLT template with `##OTP##`). The phone calls `POST /v1/session/otp` then `POST /v1/session`. A local desk leaves auth off and can skip MSG91. The Jetson sets `DMS_REQUIRE_DEVICE_KEY=1` and `DMS_MEDIA_DEVICE_KEY` to the same media key. Do not ship `dev-media-key`. Do not put MSG91 keys in the Expo app.
+On that service set `GUARDIAN_REQUIRE_DEVICE_KEY=1`, plus `GUARDIAN_API_KEY`, `GUARDIAN_SESSION_SECRET`, `MEDIA_DEVICE_KEY`, `CORS_ORIGINS`, `MSG91_AUTHKEY`, and `MSG91_TEMPLATE_ID` (DLT template with `##OTP##`). The phone calls `POST /v1/session/otp` (with `role`: passenger or guardian) then `POST /v1/session`. Phone auth is always on. A local desk can skip MSG91; the OTP then comes back in the JSON. The Jetson sets `DMS_REQUIRE_DEVICE_KEY=1` and `DMS_MEDIA_DEVICE_KEY` to the same media key. Do not ship `dev-media-key`. Do not put MSG91 keys in the Expo app.
 
 8. Copy the Render URL. That is the only URL the phone needs.
 
@@ -109,7 +109,7 @@ EXPO_PUBLIC_MQTT_URL=
 
 Flow: OTP → `POST /v1/session` → `GET /v1/me/trips` → `GET /v1/rides/{tripId}`. Phone contract: `cloud/FRONTEND.md`. Restart Expo.
 
-Production needs a Bearer token on `/v1`. Desk without `GUARDIAN_AUTH_REQUIRED` stays open.
+Every `/v1` phone call needs a Bearer token. A passenger sees only trips she claimed; a guardian sees trips of passengers who added her phone number.
 
 ## What goes where
 

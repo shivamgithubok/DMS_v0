@@ -1,6 +1,8 @@
-"""Cabin consent for watch and talk.
+"""Cabin consent for talk.
 
-Sharing means a guardian may ask. The stream starts only after Accept.
+Watch does not ask the cabin. A guardian with live video allowed joins the
+trip room directly. Talk still waits for Accept before the guardian mic plays
+in the cabin.
 """
 
 from __future__ import annotations
@@ -43,10 +45,14 @@ def ask(ride_id: str, kind: str, guardian_id: str, name: str) -> dict:
         "at": int(time.time() * 1000),
     }
     with _LOCK:
-        current = _LIVE.get(_key(ride_id, kind))
-        if current and current["guardianId"] == guardian_id:
+        key = _key(ride_id, kind)
+        current = _LIVE.get(key)
+        if current and (kind == "watch" or current["guardianId"] == guardian_id):
             return dict(current)
-        _PENDING[_key(ride_id, kind)] = row
+        pending = _PENDING.get(key)
+        if kind == "watch" and pending is not None:
+            return dict(pending)
+        _PENDING[key] = row
     return row
 
 

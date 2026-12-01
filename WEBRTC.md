@@ -109,7 +109,7 @@ Add:
 
 ## 4. Rooms, tracks, identities
 
-- **Room:** `ride-{rideId}` (example `ride-1842`). One active ride = one room.
+- **Room:** `{rideId}:{tripStartedAt}` (example `ride-1842:1761560000000`). One open trip = one room. The next trip on the same cab is a new room.
 - **Publisher identity:** `camera-{deviceId}` (example `camera-orin-nano-01`).
 - **Viewer identity:** `viewer-{guardianId}` or `viewer-{rideId}-{random}`.
 - **Live track:** `cabin`. For now that track is the driver camera only (640×360 @ 12 fps, ~800 kbps) plus the microphone, also named `cabin`. The passenger camera is not stitched into this picture.

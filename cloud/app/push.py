@@ -17,7 +17,7 @@ from sqlalchemy.orm import Session
 
 from .config import settings
 from .mapping import audience_for
-from .models import Guardian, Person, Ride, RideMember, Trip
+from .models import Trip
 
 log = logging.getLogger("vms.push")
 
@@ -41,50 +41,29 @@ def trip_name(db: Session, ride_id: str, alert) -> str:
     return ride_id
 
 
-def trip_for_ride(db: Session, ride_id: str) -> Trip | None:
-    trip = db.scalars(
-        select(Trip).where(Trip.ride_id == ride_id, Trip.status == "active").order_by(Trip.started_at.desc())
-    ).first()
-    if trip is not None:
-        return trip
-    return db.scalars(select(Trip).where(Trip.ride_id == ride_id).order_by(Trip.started_at.desc())).first()
+def trip_for_alert(db: Session, ride_id: str, alert) -> Trip | None:
+    """Only the trip the alert happened on. An alert outside any trip pages nobody."""
+    started = getattr(alert, "trip_started_at", None)
+    if not started:
+        return None
+    return db.scalars(select(Trip).where(Trip.ride_id == ride_id, Trip.started_at == int(started))).first()
 
 
-def tokens_for(db: Session, ride_id: str) -> list[str]:
+def tokens_for(db: Session, ride_id: str, alert) -> list[str]:
+    from .access import notify_guardians
+
     tokens: list[str] = []
-    seen: set[str] = set()
-
-    def add(token: str) -> None:
-        value = (token or "").strip()
-        if value and value not in seen:
-            seen.add(value)
+    for person in notify_guardians(db, trip_for_alert(db, ride_id, alert)):
+        value = (person.push_token or "").strip()
+        if value and value not in tokens:
             tokens.append(value)
-
-    ride = db.get(Ride, ride_id)
-    if ride is not None:
-        from .watchers import notify_people
-
-        for person in notify_people(db, ride, trip_for_ride(db, ride_id)):
-            add(person.push_token)
-    rows = db.scalars(
-        select(Guardian).where(Guardian.ride_id == ride_id, Guardian.can_notify.is_(True))
-    ).all()
-    for row in rows:
-        add(row.push_token)
-    members = db.scalars(
-        select(RideMember).where(RideMember.ride_id == ride_id, RideMember.can_notify.is_(True))
-    ).all()
-    for member in members:
-        person = db.get(Person, member.person_id)
-        if person is not None:
-            add(person.push_token)
     return tokens
 
 
 def notify(db: Session, ride_id: str, alert) -> int:
     if not should_notify(alert):
         return 0
-    targets = tokens_for(db, ride_id)
+    targets = tokens_for(db, ride_id, alert)
     if not targets:
         return 0
     body = {
@@ -95,6 +74,28 @@ def notify(db: Session, ride_id: str, alert) -> int:
         "tripId": trip_name(db, ride_id, alert),
         "kind": alert.kind,
         "severity": alert.severity,
+        "audience": "family",
+    }
+    threading.Thread(target=deliver, args=(targets, body), name="push", daemon=True).start()
+    return len(targets)
+
+
+def notify_trip_start(db: Session, trip: Trip, passenger) -> int:
+    """Meera just claimed a cab. Page her linked guardians once."""
+    from .access import notify_guardians
+
+    targets = [p.push_token.strip() for p in notify_guardians(db, trip) if (p.push_token or "").strip()]
+    if not targets:
+        return 0
+    who = passenger.name or "Your passenger"
+    body = {
+        "title": f"{who} started a trip",
+        "detail": "Tap to follow the journey.",
+        "alertId": "",
+        "rideId": trip.ride_id,
+        "tripId": trip.public_id or trip.ride_id,
+        "kind": "trip_started",
+        "severity": "info",
         "audience": "family",
     }
     threading.Thread(target=deliver, args=(targets, body), name="push", daemon=True).start()

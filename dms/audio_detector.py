@@ -38,6 +38,14 @@ from .state import AudioState
 
 log = logging.getLogger("dms.audio")
 
+
+def hold_for(since: float | None, now: float, seconds: float, active: bool) -> tuple[float | None, bool]:
+    """Keep a start time while ``active`` and report when it has lasted ``seconds``."""
+    if not active:
+        return None, False
+    start = now if since is None else since
+    return start, now - start >= seconds
+
 SCREAM_LABELS = ("Screaming",)
 SHOUT_LABELS = ("Shout", "Yell", "Bellow", "Children shouting", "Battle cry")
 SPEECH_LABELS = ("Speech", "Conversation", "Narration, monologue", "Babbling", "Hubbub, speech noise, speech babble")
@@ -363,6 +371,9 @@ class AudioDetector:
         self.latency_ms = 0.0
         self.error = ""
         self._kws_status = "off"
+        self._scream_since: float | None = None
+        self._alter_since: float | None = None
+        self._abusive_heard = 0.0
         self._pick_backend()
         self.ring = RingBuffer(6.0, self.capture_rate)
         self.ring16 = RingBuffer(6.0, 16000) if self.capture_rate != 16000 else self.ring
@@ -594,8 +605,8 @@ class AudioDetector:
         speech = max([scores.get(k, 0.0) for k in SPEECH_LABELS] + [0.0])
         crowd = max([scores.get(k, 0.0) for k in CROWD_LABELS] + [0.0])
         level = scores.get("_level", dbfs(x))
-        if scream >= cfg.scream_threshold:
-            self._alert(A.SCREAM, scream, "Screaming detected in cabin", x, t_last, now)
+        self._scream_since, scream_held = hold_for(self._scream_since, now, 1.0, scream >= cfg.scream_threshold)
+        self._episode(A.SCREAM, scream_held, scream, "Screaming detected in cabin", x, t_last, now)
 
         loud_voice = (speech >= 0.3 or shout >= cfg.shout_threshold) and level >= cfg.altercation_loud_dbfs
         self.hops.append((now, loud_voice, shout >= cfg.shout_threshold, crowd >= 0.25))
@@ -605,26 +616,31 @@ class AudioDetector:
         loud_s = sum(1 for h in self.hops if h[1]) * hop
         shouts = sum(1 for h in self.hops if h[2])
         overlapping = sum(1 for h in self.hops if h[3])
-        if loud_s >= cfg.altercation_min_s and (shouts >= 2 or overlapping >= 2):
-            conf = min(1.0, 0.5 + 0.1 * shouts + 0.1 * overlapping)
-            self._alert(A.ALTERCATION, conf, "Loud overlapping voices / shouting in cabin", x, t_last, now)
+        arguing = loud_s >= cfg.altercation_min_s and (shouts >= 2 or overlapping >= 2)
+        self._alter_since, alter_held = hold_for(self._alter_since, now, 4.0, arguing)
+        conf = min(1.0, 0.5 + 0.1 * shouts + 0.1 * overlapping) if alter_held else 0.0
+        self._episode(A.ALTERCATION, alter_held, conf, "Loud overlapping voices / shouting in cabin", x, t_last, now)
+        # The keyword callback opens this episode so the saved text names the word.
+        # This call only holds it open and then starts the quiet gap.
+        abusive = now - self._abusive_heard < 2.0
+        if not (abusive and self.bus.opening("dms", A.ABUSIVE_LANGUAGE)):
+            self._episode(A.ABUSIVE_LANGUAGE, abusive, 0.0, "", None, t_last, now)
 
     def _on_keyword(self, word: str, conf: float) -> None:
         x, t_last = self.ring16.latest(16000)
         masked = word[0] + "*" * max(0, len(word) - 1)
-        self._alert(A.ABUSIVE_LANGUAGE, conf, f"Abusive language detected ({masked})", x, t_last, time.monotonic(),
-                    extra={"keyword": masked})
+        now = time.monotonic()
+        self._abusive_heard = now
+        self._episode(A.ABUSIVE_LANGUAGE, True, conf, f"Abusive language detected ({masked})", x, t_last, now,
+                      extra={"keyword": masked})
 
-    def _alert(self, kind: str, conf: float, text: str, x: np.ndarray, t_last: float, now: float, extra=None) -> None:
-        latency = self._onset_latency_ms(x, t_last, now)
+    def _episode(self, kind: str, active: bool, conf: float, text: str, x, t_last: float, now: float, extra=None) -> None:
+        latency = self._onset_latency_ms(x, t_last, now) if x is not None and len(x) else 0.0
         alert = A.Alert(type=kind, category=A.AUDIO, confidence=float(conf), description=text, reason=kind.lower(),
                         extra={"detection_latency_ms": round(latency), "backend": self.backend_name, **(extra or {})})
-        last = self.bus._last.get((alert.type, alert.reason))
-        if last is not None and now - last < self.cfg.alert_cooldown_s:
-            return
-        if self.cfg.save_snippets:
+        if active and self.cfg.save_snippets and x is not None and self.bus.opening("dms", kind):
             alert.audio_path = self._save_snippet(kind)
-        if self.bus.emit(alert, cooldown_s=self.cfg.alert_cooldown_s):
+        if self.bus.episode(alert, active, quiet_s=A.AUDIO_QUIET_S):
             self.latency_ms = latency
             self.last_event, self.last_event_ts = kind, time.time()
 

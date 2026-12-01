@@ -11,12 +11,12 @@ from pydantic import BaseModel, Field
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import auth, consent, drivers, occupants, people, watchers, msg91
+from . import access, auth, consent, drivers, links, occupants, people, msg91
 from . import devices as device_reg
 from .config import settings
-from .db import get_db, init_db
+from .db import SessionLocal, get_db, init_db
 from .hub import hub
-from .models import AccessAudit, Alert, Guardian, GuardianRecording, LiveFrame, MediaClip, Notice, Place, Ride, Trip
+from .models import AccessAudit, Alert, GuardianRecording, LiveFrame, MediaClip, Notice, Person, Place, Ride, Trip
 from .mqtt_ingest import ingest
 from . import clips, guardian_media, livekit_tokens, preview, push, retention, talk, watch
 from .media_contract import describe as describe_media
@@ -25,8 +25,6 @@ from .store import (
     alert_public,
     alerts_for_window,
     analysis_public,
-    history_public,
-    link_expired,
     publisher_online,
     raise_sos,
     record_point,
@@ -34,7 +32,9 @@ from .store import (
     ride_for_device,
     ride_public,
     trip_public,
-    trips_for_device,
+    close_open_trips,
+    open_device_trip,
+    release_held,
     sharing_on,
     touch_publisher,
 )
@@ -65,29 +65,25 @@ def _phone_route(path: str) -> bool:
 
 
 @app.middleware("http")
-async def guardian_session(request: Request, call_next):
-    header = request.headers.get("authorization")
-    if settings.auth_required and _phone_route(request.url.path):
+async def phone_session(request: Request, call_next):
+    request.state.person_id = None
+    if _phone_route(request.url.path):
         try:
-            request.state.person_id = auth.check_phone_session(header)
+            request.state.person_id = auth.check_phone_session(request.headers.get("authorization"))
         except HTTPException as exc:
             return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
-        return await call_next(request)
-    request.state.person_id = auth.peek_person_id(header)
     return await call_next(request)
 
 
-_cors_origins = settings.cors_origins if settings.auth_required else ["*"]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=_cors_origins,
+    allow_origins=settings.cors_origins or ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
 class SosIn(BaseModel):
-    passenger: str = ""
     latitude: float | None = None
     longitude: float | None = None
     source: str = "phone"
@@ -103,14 +99,18 @@ class TelemetryIn(BaseModel):
     model_config = {"populate_by_name": True}
 
 
-class GuardianIn(BaseModel):
-    name: str
+class GuardianLinkIn(BaseModel):
+    phone: str
+    name: str = ""
     relationship: str = ""
-    phone: str = ""
-    sharing: bool = True
+    notify: bool | None = None
+    watch: bool | None = None
+    talk: bool | None = None
 
 
-class CapabilitiesIn(BaseModel):
+class GuardianLinkPatch(BaseModel):
+    name: str | None = None
+    relationship: str | None = None
     notify: bool | None = None
     watch: bool | None = None
     talk: bool | None = None
@@ -135,46 +135,30 @@ class DriverEnrollIn(BaseModel):
     name: str = ""
 
 
-class PlaceIn(BaseModel):
-    name: str = "Home"
-    lat: float | None = None
-    lon: float | None = None
-    latitude: float | None = None
-    longitude: float | None = None
-    radiusM: float = 80
-
-
 class PushIn(BaseModel):
     token: str
     ride_id: str = ""
 
 
 class SessionIn(BaseModel):
-    key: str = ""
-    guardianId: str = ""
-    personId: str = ""
-    phone: str = ""
-    code: str = ""
+    phone: str
+    code: str
 
 
-class WatchInviteIn(BaseModel):
-    phone: str = ""
-    name: str = ""
-    personId: str = ""
-    notify: bool = True
-    watch: bool = False
-    talk: bool = False
+class ClaimIn(BaseModel):
+    code: str
 
 
-class OccupantIn(BaseModel):
-    personId: str = ""
-    role: str = "passenger"
-    code: str = ""
+class TripSessionIn(BaseModel):
+    action: str = "start"
+    startedAt: int = 0
+    tripId: str = ""
 
 
 class OtpIn(BaseModel):
     phone: str
     name: str = ""
+    role: str = ""
 
 
 class MediaTokenIn(BaseModel):
@@ -206,13 +190,7 @@ class ClipFrameIn(BaseModel):
     image_b64: str
 
 
-class RecordingIn(BaseModel):
-    action: str = "start"
-    guardianId: str = ""
-
-
 class SnapshotIn(BaseModel):
-    guardianId: str = ""
     channel: str = "dms"
 
 
@@ -236,31 +214,38 @@ def health():
     return {"ok": True, "mqtt": {"connected": bool(ingest.connected)}}
 
 
-def _session_body(person_id: str, token: str, expires_at: int) -> dict:
+def _session_body(person: Person, token: str, expires_at: int) -> dict:
     return {
         "token": token,
         "expiresAt": expires_at,
-        "personId": person_id,
-        "guardianId": person_id,
-        "authRequired": bool(settings.auth_required),
+        "personId": person.id,
+        "role": person.role,
+        "name": person.name,
+        "phone": person.phone,
     }
 
 
+def _role(value: str, *, required: bool) -> str:
+    role = (value or "").strip().lower()
+    if not role and not required:
+        return ""
+    if role not in people.ROLES:
+        raise HTTPException(400, "role must be passenger or guardian")
+    return role
+
+
 @app.post("/v1/session/otp")
-def request_otp(body: OtpIn, db: Session = Depends(get_db)):
-    person = people.find_by_phone(db, body.phone)
-    if person is None:
-        person = people.ensure_person(
-            db, f"person-{uuid.uuid4().hex[:10]}", body.name.strip(), body.phone.strip()
-        )
-        db.commit()
-    code, expires_at = auth.issue_otp(body.phone)
+def request_otp(body: OtpIn):
+    """Step 1. Nothing is stored about the person until the code is proven."""
+    phone = people.normalize_phone(body.phone)
+    role = _role(body.role, required=False)
+    code, expires_at = auth.issue_otp(phone, role, body.name.strip())
     if msg91.configured():
         try:
-            msg91.send_otp(body.phone, code)
+            msg91.send_otp(phone, code)
         except msg91.SmsError as exc:
             raise HTTPException(exc.status, exc.detail) from exc
-    out = {"ok": True, "personId": person.id, "expiresAt": expires_at}
+    out = {"ok": True, "phone": phone, "expiresAt": expires_at}
     if auth.echo_otp():
         out["code"] = code
     return out
@@ -268,200 +253,217 @@ def request_otp(body: OtpIn, db: Session = Depends(get_db)):
 
 @app.post("/v1/session")
 def create_session(body: SessionIn, db: Session = Depends(get_db)):
-    """Mint a phone token. OTP is the login. The API key path stays for desk bootstrap."""
-    person_id = (body.personId or body.guardianId or "").strip()
-    if body.code.strip() and body.phone.strip():
-        auth.check_otp(body.phone, body.code)
-        person = people.find_by_phone(db, body.phone) or people.get_person(db, person_id)
-        if person is None:
-            raise HTTPException(404, "person not found")
-        if not settings.session_secret:
-            return _session_body(person.id, "", 0)
-        token, expires_at = auth.issue_session(person.id)
-        return _session_body(person.id, token, expires_at)
-    if not settings.auth_required:
-        guardian_id = person_id or "guardian"
-        if not settings.session_secret:
-            return _session_body(guardian_id, "", 0)
-        token, expires_at = auth.issue_session(guardian_id)
-        return _session_body(guardian_id, token, expires_at)
-    if not auth.session_configured():
-        raise HTTPException(503, "guardian auth is not configured")
-    if body.key != settings.guardian_api_key:
+    """Step 2. The phone number is the account. Its role is fixed the first time it signs in."""
+    phone = people.normalize_phone(body.phone)
+    wanted, name = auth.check_otp(phone, body.code)
+    person = people.find_by_phone(db, phone)
+    if person is None:
+        role = _role(wanted, required=True)
+        person = people.ensure_person(db, f"person-{uuid.uuid4().hex[:10]}", name, phone)
+        person.role = role
+    elif person.role and wanted and person.role != wanted:
+        raise HTTPException(409, f"this number is registered as a {person.role}")
+    elif not person.role:
+        person.role = _role(wanted, required=True)
+    if name and not person.name:
+        person.name = name
+    if person.role == people.GUARDIAN:
+        links.attach_guardian(db, person)
+    db.commit()
+    token, expires_at = auth.issue_session(person.id)
+    return _session_body(person, token, expires_at)
+
+
+def _me(request: Request, db: Session) -> Person:
+    person = people.get_person(db, auth.actor_id(request) or "")
+    if person is None:
         raise HTTPException(401, "sign in required")
-    if not person_id:
-        raise HTTPException(400, "personId is required")
-    token, expires_at = auth.issue_session(person_id)
-    return _session_body(person_id, token, expires_at)
+    if person.role not in people.ROLES:
+        raise HTTPException(403, "sign in again and choose passenger or guardian")
+    return person
+
+
+def _require_role(person: Person, role: str) -> None:
+    if person.role != role:
+        raise HTTPException(403, f"only a {role} can do this")
+
+
+def _trip_rows(db: Session, person: Person) -> list[dict]:
+    items = []
+    for trip, owner in access.visible_trips(db, person)[:40]:
+        ride = db.get(Ride, trip.ride_id)
+        if ride is None:
+            continue
+        body = trip_public(ride, trip, db)
+        body["passengerId"] = owner
+        items.append(body)
+    return items
 
 
 @app.get("/v1/me")
 def me(request: Request, db: Session = Depends(get_db)):
-    person_id = auth.actor_id(request)
-    if not person_id:
-        raise HTTPException(401, "sign in required")
-    person = people.get_person(db, person_id)
-    if person is None:
-        people.backfill_all(db)
-        person = people.get_person(db, person_id)
-    if person is None:
-        person = people.ensure_person(db, person_id)
-        db.commit()
-    body = people.me_public(db, person)
-    trips = watchers.trips_for_person(db, person.id)
+    person = _me(request, db)
+    body = people.me_public(person)
+    trips = _trip_rows(db, person)
     body["currentTrip"] = next((item for item in trips if item.get("status") == "active"), trips[0] if trips else None)
     return body
 
 
-def _actor_person(request: Request, db: Session):
-    person_id = auth.actor_id(request)
-    if not person_id:
-        raise HTTPException(401, "sign in required")
-    person = people.get_person(db, person_id)
-    if person is None:
-        people.backfill_all(db)
-        person = people.get_person(db, person_id)
-    if person is None:
-        person = people.ensure_person(db, person_id)
-        db.flush()
-    return person
-
-
-def _invite_target(db: Session, body: WatchInviteIn):
-    if body.personId.strip():
-        person = people.get_person(db, body.personId.strip())
-        if person is not None:
-            return person
-        return people.ensure_person(db, body.personId.strip(), body.name.strip())
-    if body.phone.strip():
-        person = people.find_by_phone(db, body.phone)
-        if person is not None:
-            return person
-        return people.ensure_person(db, f"person-{uuid.uuid4().hex[:10]}", body.name.strip(), body.phone.strip())
-    raise HTTPException(400, "phone or personId is required")
-
-
 @app.get("/v1/me/trips")
 def my_trips(request: Request, db: Session = Depends(get_db)):
-    person = _actor_person(request, db)
-    return {"trips": watchers.trips_for_person(db, person.id)}
+    """Passenger: trips she claimed. Guardian: trips of passengers who added her number."""
+    return {"trips": _trip_rows(db, _me(request, db))}
 
 
-@app.get("/v1/me/watching")
-def my_watching(request: Request, db: Session = Depends(get_db)):
-    person = _actor_person(request, db)
-    rows = watchers.watching(db, person.id, accepted_only=False)
-    return {"watching": [watchers.public_link(db, row) for row in rows]}
+@app.get("/v1/history")
+def history(request: Request, db: Session = Depends(get_db)):
+    """Older builds. Same list as /v1/me/trips."""
+    return {"rides": _trip_rows(db, _me(request, db))}
 
 
-@app.get("/v1/me/watchers")
-def my_watchers(request: Request, db: Session = Depends(get_db)):
-    person = _actor_person(request, db)
-    rows = watchers.watched_by(db, person.id, accepted_only=False)
-    return {"watchers": [watchers.public_link(db, row) for row in rows]}
+@app.get("/v1/me/guardians")
+def my_guardians(request: Request, db: Session = Depends(get_db)):
+    person = _me(request, db)
+    _require_role(person, people.PASSENGER)
+    return {"guardians": [links.public_for_passenger(db, row) for row in links.for_passenger(db, person.id)]}
 
 
-@app.post("/v1/me/watching")
-def request_watch(request: Request, body: WatchInviteIn, db: Session = Depends(get_db)):
-    """Priya asks to watch Meera. Meera accepts."""
-    actor = _actor_person(request, db)
-    subject = _invite_target(db, body)
-    status = "accepted" if not settings.auth_required else "pending"
-    try:
-        row = watchers.ensure_link(
-            db,
-            actor.id,
-            subject.id,
-            status=status,
-            can_notify=body.notify,
-            can_watch=body.watch,
-            can_talk=body.talk,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+@app.post("/v1/me/guardians")
+def add_my_guardian(body: GuardianLinkIn, request: Request, db: Session = Depends(get_db)):
+    """Meera names Priya's number. Linked now if Priya is already a guardian, else when she signs up."""
+    person = _me(request, db)
+    _require_role(person, people.PASSENGER)
+    row = links.add(
+        db,
+        person,
+        body.phone,
+        name=body.name,
+        relationship=body.relationship,
+        notify=body.notify,
+        watch=body.watch,
+        talk=body.talk,
+    )
     db.commit()
-    return watchers.public_link(db, row)
+    return links.public_for_passenger(db, row)
 
 
-@app.post("/v1/me/watchers")
-def invite_watcher(request: Request, body: WatchInviteIn, db: Session = Depends(get_db)):
-    """Meera invites Priya to watch her. Priya accepts."""
-    actor = _actor_person(request, db)
-    watcher = _invite_target(db, body)
-    status = "accepted" if not settings.auth_required else "pending"
-    try:
-        row = watchers.ensure_link(
-            db,
-            watcher.id,
-            actor.id,
-            status=status,
-            can_notify=body.notify,
-            can_watch=body.watch,
-            can_talk=body.talk,
-        )
-    except ValueError as exc:
-        raise HTTPException(400, str(exc)) from exc
+def _own_link(db: Session, person: Person, link_id: str):
+    row = links.get_link(db, link_id)
+    if row is None or row.passenger_id != person.id:
+        raise HTTPException(404, "guardian not found")
+    return row
+
+
+@app.patch("/v1/me/guardians/{link_id}")
+def edit_my_guardian(link_id: str, body: GuardianLinkPatch, request: Request, db: Session = Depends(get_db)):
+    person = _me(request, db)
+    _require_role(person, people.PASSENGER)
+    row = _own_link(db, person, link_id)
+    if body.name is not None:
+        row.name = body.name.strip()
+    if body.relationship is not None:
+        row.relationship = body.relationship.strip()
+    links.update(row, notify=body.notify, watch=body.watch, talk=body.talk)
     db.commit()
-    return watchers.public_link(db, row)
+    return links.public_for_passenger(db, row)
 
 
-@app.post("/v1/watchers/{link_id}/accept")
-def accept_watch(link_id: str, request: Request, db: Session = Depends(get_db)):
-    actor = _actor_person(request, db)
-    row = watchers.get_link(db, link_id)
-    if row is None:
-        raise HTTPException(404, "invite not found")
-    if actor.id not in {row.watcher_id, row.subject_id}:
-        raise HTTPException(403, "not your invite")
-    watchers.accept(db, row)
+@app.delete("/v1/me/guardians/{link_id}")
+def remove_my_guardian(link_id: str, request: Request, db: Session = Depends(get_db)):
+    person = _me(request, db)
+    _require_role(person, people.PASSENGER)
+    db.delete(_own_link(db, person, link_id))
     db.commit()
-    return watchers.public_link(db, row)
+    return {"ok": True}
 
 
-def _attach_occupant(db: Session, trip, request: Request, body: OccupantIn):
-    actor = auth.actor_id(request)
-    person_id = (body.personId or "").strip() or (actor or "")
-    if settings.auth_required:
-        if not actor:
-            raise HTTPException(401, "sign in required")
-        if person_id != actor:
-            raise HTTPException(403, "not your account")
-    if not person_id:
-        raise HTTPException(400, "personId is required")
-    person = people.get_person(db, person_id) or people.ensure_person(db, person_id)
-    row = occupants.add(db, trip, person, role=body.role or "passenger")
+@app.get("/v1/me/passengers")
+def my_passengers(request: Request, db: Session = Depends(get_db)):
+    person = _me(request, db)
+    _require_role(person, people.GUARDIAN)
+    return {"passengers": [links.public_for_guardian(db, row) for row in links.for_guardian(db, person.id)]}
+
+
+@app.delete("/v1/me/passengers/{link_id}")
+def leave_passenger(link_id: str, request: Request, db: Session = Depends(get_db)):
+    person = _me(request, db)
+    _require_role(person, people.GUARDIAN)
+    row = links.get_link(db, link_id)
+    if row is None or row.guardian_id != person.id:
+        raise HTTPException(404, "passenger not found")
+    db.delete(row)
     db.commit()
+    return {"ok": True}
+
+
+@app.post("/v1/trips/claim")
+def claim_trip(body: ClaimIn, request: Request, db: Session = Depends(get_db)):
+    """Passenger scans the cabin code. Open trips only, and only for herself."""
+    person = _me(request, db)
+    _require_role(person, people.PASSENGER)
+    trip = occupants.trip_for_code(db, body.code)
+    if trip is None:
+        raise HTTPException(404, "that code is not an open trip")
+    fresh = person.id not in occupants.passenger_ids(db, trip)
+    row = occupants.add(db, trip, person)
+    released = release_held(db, trip) if fresh else []
+    db.commit()
+    if fresh:
+        push.notify_trip_start(db, trip, person)
+        ride = db.get(Ride, trip.ride_id)
+        for alert in released:
+            push.notify(db, trip.ride_id, alert)
+            if ride is not None:
+                hub.publish(trip.ride_id, {
+                    "type": "alert",
+                    "alert": alert_public(alert),
+                    "ride": ride_public(ride, db, alert.trip_started_at),
+                })
     return {
         "ok": True,
         "tripId": trip.public_id or trip.ride_id,
         "rideId": trip.ride_id,
+        "startedAt": trip.started_at,
         "occupant": occupants.public_row(db, row),
     }
 
 
-@app.post("/v1/trips/claim")
-def claim_trip(body: OccupantIn, request: Request, db: Session = Depends(get_db)):
-    """Passenger scans the cabin code. Binds this person to the open trip."""
-    trip = occupants.get_trip(db, body.code)
-    if trip is None:
-        raise HTTPException(404, "trip not found")
-    return _attach_occupant(db, trip, request, body)
-
-
-@app.post("/v1/trips/{trip_key}/occupants")
-def add_trip_occupant(trip_key: str, body: OccupantIn, request: Request, db: Session = Depends(get_db)):
-    trip = occupants.get_trip(db, trip_key)
-    if trip is None:
-        raise HTTPException(404, "trip not found")
-    return _attach_occupant(db, trip, request, body)
-
-
 @app.get("/v1/trips/{trip_key}/occupants")
-def list_trip_occupants(trip_key: str, db: Session = Depends(get_db)):
+def list_trip_occupants(trip_key: str, request: Request, db: Session = Depends(get_db)):
+    person = _me(request, db)
     trip = occupants.get_trip(db, trip_key)
     if trip is None:
         raise HTTPException(404, "trip not found")
+    if not access.can_see(db, person, trip):
+        raise HTTPException(403, "not on this trip")
     return {"occupants": [occupants.public_row(db, row) for row in occupants.list_for_trip(db, trip)]}
+
+
+@app.post("/v1/devices/{device_id}/trip-session")
+def device_trip_session(device_id: str, body: TripSessionIn, key: str = "", db: Session = Depends(get_db)):
+    """Jetson run.sh boundary. End the open cloud trip, or end it and open the next one."""
+    _check_device_key(key, device_id, db)
+    ride = ride_for_device(db, device_id)
+    if ride is None:
+        raise HTTPException(404, "device not registered")
+    now = int(time.time() * 1000)
+    action = (body.action or "start").strip().lower()
+    if action == "end":
+        close_open_trips(db, ride.id, now)
+        db.commit()
+        return {"ok": True, "status": "ended", "rideId": ride.id}
+    if action != "start":
+        raise HTTPException(400, "action must be start or end")
+    started = int(body.startedAt or now)
+    trip = open_device_trip(db, ride, device_id, started, body.tripId)
+    db.commit()
+    return {
+        "ok": True,
+        "claimCode": trip.claim_code,
+        "tripId": trip.public_id or trip.ride_id,
+        "rideId": trip.ride_id,
+        "startedAt": trip.started_at,
+    }
 
 
 @app.get("/v1/devices/{device_id}/trip-claim")
@@ -471,9 +473,7 @@ def device_trip_claim(device_id: str, key: str = "", db: Session = Depends(get_d
     if trip is None:
         ride = ride_for_device(db, device_id)
         if ride is not None:
-            trip = db.scalars(
-                select(Trip).where(Trip.ride_id == ride.id, Trip.status == "active").order_by(Trip.started_at.desc())
-            ).first()
+            trip = access.active_trip(db, ride.id)
     if trip is None:
         raise HTTPException(404, "no open trip")
     code = occupants.ensure_claim_code(db, trip)
@@ -486,50 +486,58 @@ def device_trip_claim(device_id: str, key: str = "", db: Session = Depends(get_d
     }
 
 
-@app.get("/v1/history")
-def history(deviceId: str = "", db: Session = Depends(get_db)):
-    trips = trips_for_device(db, deviceId)
-    if trips:
-        items = []
-        for trip in trips:
-            ride = db.get(Ride, trip.ride_id) or ride_for_device(db, trip.device_id)
-            items.append(trip_public(ride, trip, db))
-        return {"rides": items}
-    query = select(Ride)
-    if deviceId:
-        query = query.where(Ride.device_id == deviceId)
-    rows = db.scalars(query).all()
-    rows.sort(key=lambda ride: ride.started_at or 0, reverse=True)
-    return {"rides": [history_public(db, ride) for ride in rows]}
-
-
-def _require_ride_access(request: Request, db: Session, ride: Ride) -> None:
-    if not settings.auth_required:
-        return
-    live = db.scalars(
-        select(Trip).where(Trip.ride_id == ride.id, Trip.status == "active").limit(1)
-    ).first()
-    if not watchers.ride_has_people(db, ride) and live is None:
-        return
-    actor = auth.actor_id(request)
-    if not actor or not watchers.can_see_ride(db, actor, ride):
+def _open(
+    request: Request,
+    db: Session,
+    key: str,
+    started_at: int | None = None,
+    *,
+    role: str | None = None,
+    live: bool = False,
+) -> tuple[Person, Ride, Trip]:
+    """Every phone ride route goes through here. 403 unless this person may see the trip."""
+    person = _me(request, db)
+    ride, focus = resolve_ride(db, key, started_at)
+    if ride is None:
+        raise HTTPException(404, "ride not found")
+    trip = access.trip_on_ride(db, person, ride, focus)
+    if trip is None:
         raise HTTPException(403, "not on this trip")
+    if role is not None:
+        _require_role(person, role)
+    if live and trip.status != "active":
+        raise HTTPException(410, "this trip has ended")
+    return person, ride, trip
+
+
+def _trip_window(trip: Trip, at: int | None) -> bool:
+    value = int(at or 0)
+    return value >= int(trip.started_at) and (trip.ended_at is None or value <= int(trip.ended_at))
 
 
 @app.get("/v1/rides/{ride_id}")
 def get_ride(ride_id: str, request: Request, startedAt: int | None = None, db: Session = Depends(get_db)):
-    ride, focus = resolve_ride(db, ride_id, startedAt)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    _require_ride_access(request, db, ride)
-    return ride_public(ride, db, focus)
+    _person, ride, trip = _open(request, db, ride_id, startedAt)
+    body = ride_public(ride, db, trip.started_at)
+    if trip.status != "active":
+        body.update(
+            {
+                "seats": [],
+                "driverState": "unavailable",
+                "speedKmh": None,
+                "etaMin": None,
+                "heading": None,
+                "publisherOnline": False,
+            }
+        )
+        if trip.end_lat is None:
+            body["position"] = body["route"][-1] if body["route"] else {"latitude": None, "longitude": None}
+    return body
 
 
 @app.get("/v1/rides/{ride_id}/analysis")
-def get_analysis(ride_id: str, channel: str | None = None, db: Session = Depends(get_db)):
-    ride, _focus = resolve_ride(db, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
+def get_analysis(ride_id: str, request: Request, channel: str | None = None, db: Session = Depends(get_db)):
+    _person, ride, _trip = _open(request, db, ride_id, live=True)
     wanted = (channel or "").strip().lower() or None
     if wanted and wanted not in {"dms", "cms"}:
         raise HTTPException(400, "channel must be dms or cms")
@@ -539,20 +547,14 @@ def get_analysis(ride_id: str, channel: str | None = None, db: Session = Depends
 @app.get("/v1/rides/{ride_id}/alerts")
 def list_alerts(
     ride_id: str,
+    request: Request,
     status: str = "all",
     channel: str | None = None,
     startedAt: int | None = None,
     db: Session = Depends(get_db),
 ):
-    ride, focus = resolve_ride(db, ride_id, startedAt)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    ride_id = ride.id
-    if focus is not None:
-        trip = db.scalars(select(Trip).where(Trip.ride_id == ride_id, Trip.started_at == int(focus))).first()
-        rows = [] if trip is None else alerts_for_window(db, ride_id, trip.started_at, trip.ended_at)
-    else:
-        rows = db.scalars(select(Alert).where(Alert.ride_id == ride_id).order_by(Alert.at.desc())).all()
+    _person, ride, trip = _open(request, db, ride_id, startedAt)
+    rows = alerts_for_window(db, ride.id, trip.started_at, trip.ended_at)
     wanted = (channel or "").strip().lower()
     if wanted in {"dms", "cms"}:
         rows = [row for row in rows if alert_channel(row) == wanted]
@@ -567,41 +569,40 @@ def list_alerts(
 
 
 @app.post("/v1/alerts/{alert_id}/ack")
-def ack_alert(alert_id: str, db: Session = Depends(get_db)):
+def ack_alert(alert_id: str, request: Request, db: Session = Depends(get_db)):
     row = db.scalars(select(Alert).where(Alert.id == alert_id)).first()
-    if row is None:
+    if row is None or not row.trip_started_at:
         raise HTTPException(404, "alert not found")
+    _open(request, db, row.ride_id, int(row.trip_started_at), role=people.GUARDIAN)
     row.acknowledged = True
     db.commit()
     return alert_public(row)
 
 
 @app.post("/v1/rides/{ride_id}/sos")
-def sos(ride_id: str, body: SosIn, db: Session = Depends(get_db)):
-    try:
-        ride, row, names = raise_sos(db, ride_id, body.passenger, body.latitude, body.longitude)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
+def sos(ride_id: str, body: SosIn, request: Request, db: Session = Depends(get_db)):
+    person, ride, trip = _open(request, db, ride_id, live=True)
+    by_name = person.name if person.role == people.PASSENGER else ""
+    ride, row, names = raise_sos(db, ride, trip, by_name, body.latitude, body.longitude)
     pushed = push.notify(db, ride.id, row)
     db.commit()
-    event = {"type": "sos", "alert": alert_public(row), "ride": ride_public(ride), "notified": names}
+    event = {"type": "sos", "alert": alert_public(row), "ride": ride_public(ride, db, trip.started_at), "notified": names}
     hub.publish(ride.id, event)
     return {
         "id": row.id,
         "at": row.at,
         "topic": f"ride/{ride.id}/sos",
         "origin": "device",
-        "note": f"Notified {', '.join(names) or 'nobody sharing'}",
+        "note": f"Notified {', '.join(names) or 'no linked guardian'}",
         "pushed": pushed,
         "alert": alert_public(row),
     }
 
 
 @app.post("/v1/rides/{ride_id}/telemetry")
-def telemetry(ride_id: str, body: TelemetryIn, db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
+def telemetry(ride_id: str, body: TelemetryIn, request: Request, db: Session = Depends(get_db)):
+    """The passenger's phone is in the cab. A guardian's location is not the trip's."""
+    _person, ride, trip = _open(request, db, ride_id, role=people.PASSENGER, live=True)
     ride.lat = body.latitude
     ride.lon = body.longitude
     if body.heading is not None:
@@ -612,170 +613,43 @@ def telemetry(ride_id: str, body: TelemetryIn, db: Session = Depends(get_db)):
         ride.eta_min = body.eta_min
     record_point(db, ride, body.latitude, body.longitude, int(time.time() * 1000), "live")
     db.commit()
-    public = ride_public(ride, db)
+    public = ride_public(ride, db, trip.started_at)
     hub.publish(ride.id, {"type": "telemetry", "ride": public})
     return public
 
 
 @app.get("/v1/rides/{ride_id}/cabin")
-def cabin(ride_id: str, db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
+def cabin(ride_id: str, request: Request, db: Session = Depends(get_db)):
+    _person, ride, _trip = _open(request, db, ride_id, live=True)
     public = ride_public(ride)
     return {"driverState": public["driverState"], "seats": public["seats"], "safetyStatus": public["safetyStatus"]}
 
 
-@app.get("/v1/rides/{ride_id}/guardians")
-def list_guardians(ride_id: str, db: Session = Depends(get_db)):
-    return {"guardians": people.list_public(db, ride_id)}
-
-
-@app.post("/v1/rides/{ride_id}/guardians")
-def add_guardian(ride_id: str, body: GuardianIn, db: Session = Depends(get_db)):
-    if db.get(Ride, ride_id) is None:
-        raise HTTPException(404, "ride not found")
-    _person, _member, row = people.add_member(
-        db,
-        ride_id,
-        name=body.name,
-        relationship=body.relationship,
-        phone=body.phone,
-        sharing=body.sharing,
-    )
-    db.commit()
-    return {"id": row.id}
-
-
-@app.post("/v1/rides/{ride_id}/guardians/{guardian_id}/sharing")
-def toggle_sharing(ride_id: str, guardian_id: str, request: Request, db: Session = Depends(get_db)):
-    auth.require_self(request, guardian_id)
-    found = people.get_on_ride(db, ride_id, guardian_id)
-    if found is None:
-        raise HTTPException(404, "guardian not found")
-    person, member, row = found
-    member.sharing = not member.sharing
-    people.mirror_member(db, member, person)
-    db.commit()
-    return {"id": row.id, "sharing": row.sharing}
-
-
-@app.post("/v1/rides/{ride_id}/guardians/{guardian_id}/capabilities")
-def set_capabilities(
-    ride_id: str, guardian_id: str, body: CapabilitiesIn, request: Request, db: Session = Depends(get_db)
-):
-    auth.require_self(request, guardian_id)
-    found = people.get_on_ride(db, ride_id, guardian_id)
-    if found is None:
-        raise HTTPException(404, "guardian not found")
-    person, member, row = found
-    if body.notify is not None:
-        member.can_notify = body.notify
-    if body.watch is not None:
-        member.can_watch = body.watch
-    if body.talk is not None:
-        member.can_talk = body.talk
-    people.mirror_member(db, member, person)
-    db.commit()
-    return {"id": row.id, "notify": row.can_notify, "watch": row.can_watch, "talk": row.can_talk}
-
-
-def _active_trip(db: Session, ride_id: str) -> Trip | None:
-    return db.scalars(
-        select(Trip).where(Trip.ride_id == ride_id, Trip.status == "active").order_by(Trip.started_at.desc())
-    ).first()
-
-
-def _ride_for_link(db: Session, key: str) -> Ride:
-    """A trip id is the shared link. It stops working after the trip ends and the grace passes."""
-    trip = db.scalars(select(Trip).where(Trip.public_id == key)).first()
-    if trip is not None:
-        if link_expired(trip):
-            raise HTTPException(410, "this trip link has ended")
-        ride = db.get(Ride, trip.ride_id)
-        if ride is None:
-            raise HTTPException(404, "ride not found")
-        return ride
-    ride = db.get(Ride, key)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    return ride
-
-
-def _place_public(row: Place) -> dict:
-    return {"id": row.id, "name": row.name, "lat": row.lat, "lon": row.lon, "radiusM": row.radius_m}
-
-
-@app.get("/v1/rides/{ride_id}/places")
-def list_places(ride_id: str, db: Session = Depends(get_db)):
-    if db.get(Ride, ride_id) is None:
-        raise HTTPException(404, "ride not found")
-    rows = db.scalars(select(Place).where(Place.ride_id == ride_id)).all()
-    return {"places": [_place_public(row) for row in rows]}
-
-
-@app.post("/v1/rides/{ride_id}/places")
-def add_place(ride_id: str, body: PlaceIn, db: Session = Depends(get_db)):
-    if db.get(Ride, ride_id) is None:
-        raise HTTPException(404, "ride not found")
-    lat = body.lat if body.lat is not None else body.latitude
-    lon = body.lon if body.lon is not None else body.longitude
-    if lat is None or lon is None:
-        raise HTTPException(400, "lat and lon are required")
-    row = Place(
-        id=f"place-{uuid.uuid4().hex[:8]}",
-        ride_id=ride_id,
-        name=(body.name or "Home").strip() or "Home",
-        lat=float(lat),
-        lon=float(lon),
-        radius_m=float(body.radiusM or 80),
-    )
-    db.add(row)
-    db.commit()
-    return _place_public(row)
-
-
-@app.get("/v1/devices/{device_id}/places")
-def device_places(device_id: str, key: str = "", db: Session = Depends(get_db)):
-    _check_device_key(key, device_id, db)
-    ride = _ride_or_404(db, device_id)
-    rows = db.scalars(select(Place).where(Place.ride_id == ride.id)).all()
-    return {"places": [_place_public(row) for row in rows]}
-
-
 @app.post("/v1/rides/{ride_id}/share")
-def share(ride_id: str, db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    trip = _active_trip(db, ride_id)
-    if trip is None:
-        trip = db.scalars(select(Trip).where(Trip.ride_id == ride_id).order_by(Trip.started_at.desc())).first()
-    if trip is not None and trip.public_id:
-        ride.share_link = f"vms://trip/{trip.public_id}"
-        expires = trip.link_expires_at
-    else:
-        ride.share_link = f"vms://trip/{ride_id}"
-        expires = None
-    names = [g.name for g in db.scalars(select(Guardian).where(Guardian.ride_id == ride_id, Guardian.sharing.is_(True)))]
+def share(ride_id: str, request: Request, db: Session = Depends(get_db)):
+    """The passenger shares this journey. The link opens only for people already allowed on it."""
+    _person, ride, trip = _open(request, db, ride_id, role=people.PASSENGER)
+    link = f"vms://trip/{trip.public_id or ride.id}"
+    names = [p.name or p.phone for p in access.notify_guardians(db, trip)]
     db.add(
         Notice(
             id=f"notice-{uuid.uuid4().hex[:10]}",
-            ride_id=ride_id,
+            ride_id=ride.id,
             at=int(time.time() * 1000),
             title="Trip link refreshed",
-            body=ride.share_link,
+            body=link,
             guardian_names=",".join(names),
             origin="device",
         )
     )
     db.commit()
-    return {"link": ride.share_link, "expiresAt": expires, "origin": "vehicle"}
+    return {"link": link, "expiresAt": trip.link_expires_at, "origin": "vehicle"}
 
 
 @app.get("/v1/rides/{ride_id}/notices")
-def notices(ride_id: str, db: Session = Depends(get_db)):
-    rows = db.scalars(select(Notice).where(Notice.ride_id == ride_id).order_by(Notice.at.desc())).all()
+def notices(ride_id: str, request: Request, startedAt: int | None = None, db: Session = Depends(get_db)):
+    _person, ride, trip = _open(request, db, ride_id, startedAt)
+    rows = db.scalars(select(Notice).where(Notice.ride_id == ride.id).order_by(Notice.at.desc())).all()
     return {
         "notices": [
             {
@@ -787,8 +661,21 @@ def notices(ride_id: str, db: Session = Depends(get_db)):
                 "origin": n.origin,
             }
             for n in rows
+            if _trip_window(trip, n.at)
         ]
     }
+
+
+def _place_public(row: Place) -> dict:
+    return {"id": row.id, "name": row.name, "lat": row.lat, "lon": row.lon, "radiusM": row.radius_m}
+
+
+@app.get("/v1/devices/{device_id}/places")
+def device_places(device_id: str, key: str = "", db: Session = Depends(get_db)):
+    _check_device_key(key, device_id, db)
+    ride = _ride_or_404(db, device_id)
+    rows = db.scalars(select(Place).where(Place.ride_id == ride.id)).all()
+    return {"places": [_place_public(row) for row in rows]}
 
 
 def _check_device_key(key: str, device_id: str = "", db: Session | None = None) -> None:
@@ -872,17 +759,32 @@ def _video_tracks(track: str | None) -> list[str]:
     return ["driver", "cabin"]
 
 
-def _stream_on(db: Session, ride_id: str, mode: str) -> bool:
-    return mode != "dummy" and consent.live(ride_id, "watch") is not None and sharing_on(db, ride_id)
+def _stream_on(db: Session, ride_id: str, started_at: int | None, mode: str) -> bool:
+    """The cab sends live video when a guardian is in Watch on this trip."""
+    return mode != "dummy" and watch.wanted(db, ride_id, started_at) and sharing_on(db, ride_id)
 
 
-def _may_ask(db: Session, ride_id: str, guardian_id: str, kind: str):
-    granted = watchers.ask_grant(db, ride_id, guardian_id, kind)
-    if granted is not None:
-        return granted
-    if not sharing_on(db, ride_id):
-        raise HTTPException(403, "sharing is off")
-    raise HTTPException(403, f"{kind} is not allowed")
+def _trip_room(ride_id: str, started_at: int | None) -> str:
+    return livekit_tokens.room_name(ride_id, started_at)
+
+
+def _guardian_on_trip(request: Request, db: Session, key: str, kind: str = "") -> tuple[Person, Ride, Trip]:
+    """A linked guardian on the open trip. ``kind`` watch or talk also checks what the passenger allowed."""
+    person, ride, trip = _open(request, db, key, role=people.GUARDIAN, live=True)
+    if kind:
+        link = access.guardian_link(db, person, trip)
+        allowed = link is not None and (link.can_watch if kind == "watch" else link.can_talk)
+        if not allowed:
+            raise HTTPException(403, f"{kind} is not allowed")
+    return person, ride, trip
+
+
+def _watching(request: Request, db: Session, key: str) -> Ride:
+    """A guardian allowed to watch. Joining this trip is what turns the cameras on."""
+    person, ride, trip = _guardian_on_trip(request, db, key, "watch")
+    watch.join(db, ride.id, int(trip.started_at), person.id)
+    db.commit()
+    return ride
 
 
 def media_mode(url: str) -> str:
@@ -895,29 +797,15 @@ def media_mode(url: str) -> str:
 
 
 @app.get("/v1/rides/{ride_id}/video")
-def get_video(
-    ride_id: str, request: Request, track: str = "all", guardianId: str = "", db: Session = Depends(get_db)
-):
-    ride = _ride_for_link(db, ride_id)
-    ride_id = ride.id
-    if not guardianId:
-        raise HTTPException(400, "guardianId is required")
-    auth.require_self(request, guardianId)
-    guardian = _may_ask(db, ride_id, guardianId, "watch")
-    opened = consent.live(ride.id, "watch")
-    if opened and opened["guardianId"] != guardian.id:
-        raise HTTPException(403, "cabin is already live")
-    if opened is None:
-        current = consent.pending(ride.id, "watch")
-        if current is None or current["guardianId"] != guardian.id:
-            consent.ask(ride.id, "watch", guardian.id, guardian.name)
-            consent.audit(db, ride.id, guardian.id, "watch", "ask", guardian.id)
-            db.commit()
-        raise HTTPException(403, "waiting for the cabin")
-    token, expires_at = livekit_tokens.viewer_token(ride.id, uuid.uuid4().hex[:10])
+def get_video(ride_id: str, request: Request, track: str = "all", db: Session = Depends(get_db)):
+    """Watch. Returns a token for this trip's room. The cab publishes on its next poll."""
+    _guardian, ride, trip = _guardian_on_trip(request, db, ride_id, "watch")
+    started = int(trip.started_at)
+    watch.join(db, ride.id, started, _guardian.id)
+    db.commit()
+    token, expires_at = livekit_tokens.viewer_token(ride.id, uuid.uuid4().hex[:10], started)
     mode = media_mode(settings.livekit_url)
-    watch.note(ride.id)
-    publish = _stream_on(db, ride.id, mode)
+    publish = _stream_on(db, ride.id, started, mode)
     media = describe_media(mode, publish)
     tracks = list(media["tracks"])
     if media["stream"] == "jpeg":
@@ -928,7 +816,7 @@ def get_video(
         "mode": mode,
         "stream": media["stream"],
         "token": token,
-        "room": livekit_tokens.room_name(ride.id),
+        "room": _trip_room(ride.id, started),
         "tracks": tracks,
         "video": media["video"],
         "audio": media["audio"],
@@ -941,28 +829,22 @@ def get_video(
 
 
 @app.post("/v1/rides/{ride_id}/video/cancel")
-def cancel_video(ride_id: str, db: Session = Depends(get_db)):
-    """Guardian stopped watching. The car drops the cabin stream on its next token poll."""
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    watch.clear(ride_id)
-    consent.clear(ride_id, "watch")
-    return {"ok": True, "publish": False, "room": livekit_tokens.room_name(ride.id)}
+def cancel_video(ride_id: str, request: Request, db: Session = Depends(get_db)):
+    """This guardian stopped watching. The car keeps sending while someone else is still in."""
+    person, ride, trip = _guardian_on_trip(request, db, ride_id)
+    started = int(trip.started_at)
+    watch.leave(db, ride.id, started, person.id)
+    db.commit()
+    still_on = _stream_on(db, ride.id, started, media_mode(settings.livekit_url))
+    return {"ok": True, "publish": still_on, "room": _trip_room(ride.id, int(trip.started_at))}
 
 
 @app.post("/v1/rides/{ride_id}/video/talk")
-def start_talk(ride_id: str, request: Request, guardianId: str = "", db: Session = Depends(get_db)):
+def start_talk(ride_id: str, request: Request, db: Session = Depends(get_db)):
     """Phone publishes one microphone track. The car plays it on the cabin speaker."""
-    ride = _ride_for_link(db, ride_id)
-    ride_id = ride.id
-    mode = media_mode(settings.livekit_url)
-    if mode != "livekit":
+    guardian, ride, trip = _guardian_on_trip(request, db, ride_id, "talk")
+    if media_mode(settings.livekit_url) != "livekit":
         raise HTTPException(409, "talk needs a LiveKit room")
-    if not guardianId:
-        raise HTTPException(400, "guardianId is required")
-    auth.require_self(request, guardianId)
-    guardian = _may_ask(db, ride_id, guardianId, "talk")
     opened = consent.live(ride.id, "talk")
     if opened and opened["guardianId"] != guardian.id:
         raise HTTPException(403, "cabin is already live")
@@ -974,83 +856,59 @@ def start_talk(ride_id: str, request: Request, guardianId: str = "", db: Session
             db.commit()
         raise HTTPException(403, "waiting for the cabin")
     talk.note(ride.id)
-    token, expires_at = livekit_tokens.talker_token(ride.id)
+    started = int(trip.started_at)
+    token, expires_at = livekit_tokens.talker_token(ride.id, started)
     return {
         "url": settings.livekit_url,
         "token": token,
-        "room": livekit_tokens.room_name(ride.id),
+        "room": _trip_room(ride.id, started),
         "expiresAt": expires_at,
         "tracks": ["guardian-mic"],
     }
 
 
 @app.post("/v1/rides/{ride_id}/video/talk/cancel")
-def cancel_talk(ride_id: str, db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    talk.clear(ride_id)
-    consent.clear(ride_id, "talk")
-    return {"ok": True, "talk": False, "room": livekit_tokens.room_name(ride.id)}
+def cancel_talk(ride_id: str, request: Request, db: Session = Depends(get_db)):
+    _person, ride, trip = _guardian_on_trip(request, db, ride_id)
+    talk.clear(ride.id)
+    consent.clear(ride.id, "talk")
+    return {"ok": True, "talk": False, "room": _trip_room(ride.id, int(trip.started_at))}
 
 
 @app.post("/v1/rides/{ride_id}/recordings")
-def start_guardian_recording(ride_id: str, body: RecordingIn, db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if not sharing_on(db, ride_id):
-        raise HTTPException(403, "sharing is off")
-    if not body.guardianId:
-        raise HTTPException(400, "guardianId is required")
-    try:
-        row = guardian_media.start_recording(db, ride, body.guardianId)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
+def start_guardian_recording(ride_id: str, request: Request, db: Session = Depends(get_db)):
+    guardian, ride, _trip = _guardian_on_trip(request, db, ride_id, "watch")
+    row = guardian_media.start_recording(db, ride, guardian.id)
     db.commit()
     return guardian_media.recording_public(row)
 
 
 @app.post("/v1/rides/{ride_id}/recordings/{rec_id}/cancel")
-def cancel_guardian_recording(ride_id: str, rec_id: str, db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    try:
-        row = guardian_media.cancel_recording(db, ride_id, rec_id)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
+def cancel_guardian_recording(ride_id: str, rec_id: str, request: Request, db: Session = Depends(get_db)):
+    guardian, ride, _trip = _guardian_on_trip(request, db, ride_id)
+    row = db.get(GuardianRecording, rec_id)
+    if row is None or row.ride_id != ride.id or row.guardian_id != guardian.id:
+        raise HTTPException(404, "recording not found")
+    row = guardian_media.cancel_recording(db, ride.id, rec_id)
     db.commit()
     return guardian_media.recording_public(row)
 
 
 @app.get("/v1/rides/{ride_id}/recordings")
-def get_guardian_recordings(ride_id: str, guardianId: str = "", db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if not sharing_on(db, ride_id):
-        raise HTTPException(403, "sharing is off")
-    rows = guardian_media.list_recordings(db, ride_id, guardianId)
+def get_guardian_recordings(ride_id: str, request: Request, startedAt: int | None = None, db: Session = Depends(get_db)):
+    guardian, ride, trip = _open(request, db, ride_id, startedAt, role=people.GUARDIAN)
+    rows = [row for row in guardian_media.list_recordings(db, ride.id, guardian.id) if _trip_window(trip, row.started_at)]
     return {"recordings": [guardian_media.recording_public(row) for row in rows]}
 
 
 @app.post("/v1/rides/{ride_id}/snapshots")
-def take_guardian_snapshot(ride_id: str, body: SnapshotIn, db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if not sharing_on(db, ride_id):
-        raise HTTPException(403, "sharing is off")
-    if not body.guardianId:
-        raise HTTPException(400, "guardianId is required")
+def take_guardian_snapshot(ride_id: str, body: SnapshotIn, request: Request, db: Session = Depends(get_db)):
+    guardian, ride, _trip = _guardian_on_trip(request, db, ride_id, "watch")
     channel = clips.channel_name(body.channel)
     if not channel:
         raise HTTPException(400, "channel must be dms or cms")
     try:
-        row = guardian_media.take_snapshot(db, ride, body.guardianId, channel)
-    except LookupError as exc:
-        raise HTTPException(404, str(exc)) from exc
+        row = guardian_media.take_snapshot(db, ride, guardian.id, channel)
     except FileNotFoundError as exc:
         raise HTTPException(404, str(exc)) from exc
     db.commit()
@@ -1058,27 +916,19 @@ def take_guardian_snapshot(ride_id: str, body: SnapshotIn, db: Session = Depends
 
 
 @app.get("/v1/rides/{ride_id}/snapshots")
-def get_guardian_snapshots(ride_id: str, guardianId: str = "", db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if not sharing_on(db, ride_id):
-        raise HTTPException(403, "sharing is off")
-    rows = guardian_media.list_snapshots(db, ride_id, guardianId)
+def get_guardian_snapshots(ride_id: str, request: Request, startedAt: int | None = None, db: Session = Depends(get_db)):
+    guardian, ride, trip = _open(request, db, ride_id, startedAt, role=people.GUARDIAN)
+    rows = [row for row in guardian_media.list_snapshots(db, ride.id, guardian.id) if _trip_window(trip, row.at)]
     return {"snapshots": [guardian_media.snapshot_public(row) for row in rows]}
 
 
 @app.get("/v1/rides/{ride_id}/video/preview")
-def video_preview(ride_id: str, track: str = "driver", db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if consent.live(ride_id, "watch") is None or not sharing_on(db, ride_id):
-        raise HTTPException(403, "waiting for the cabin")
+def video_preview(ride_id: str, request: Request, track: str = "driver", db: Session = Depends(get_db)):
+    ride = _watching(request, db, ride_id)
     wanted = (track or "driver").strip().lower()
     if wanted not in {"driver", "cabin"}:
         raise HTTPException(400, "track must be driver or cabin")
-    row = preview.get(ride_id, wanted)
+    row = preview.get(ride.id, wanted)
     if row is None:
         raise HTTPException(404, "no frame yet")
     return Response(content=row["image"], media_type=row["mime"])
@@ -1090,21 +940,28 @@ def media_token(device_id: str, body: MediaTokenIn, db: Session = Depends(get_db
     ride = _ride_or_404(db, device_id)
     touch_publisher(ride)
     db.commit()
-    watching = consent.live(ride.id, "watch") is not None and sharing_on(db, ride.id)
-    token, expires_at = livekit_tokens.publisher_token(ride.id, device_id, can_publish=watching)
+    trip = access.active_trip(db, ride.id)
+    started = int(trip.started_at) if trip is not None else None
     mode = media_mode(settings.livekit_url)
-    publish = _stream_on(db, ride.id, mode)
+    publish = trip is not None and _stream_on(db, ride.id, started, mode)
+    token, expires_at = livekit_tokens.publisher_token(ride.id, device_id, can_publish=publish, started_at=started)
     media = describe_media(mode, publish)
-    talking = talk.wanted(ride.id) and consent.live(ride.id, "talk") is not None and sharing_on(db, ride.id) and mode == "livekit"
+    talking = (
+        trip is not None
+        and talk.wanted(ride.id)
+        and consent.live(ride.id, "talk") is not None
+        and sharing_on(db, ride.id)
+        and mode == "livekit"
+    )
     speaker_token = ""
     if talking:
-        speaker_token, _expires = livekit_tokens.speaker_token(ride.id, device_id)
+        speaker_token, _expires = livekit_tokens.speaker_token(ride.id, device_id, started)
     return {
         "url": settings.livekit_url,
         "mode": mode,
         "stream": media["stream"],
         "token": token,
-        "room": livekit_tokens.room_name(ride.id),
+        "room": _trip_room(ride.id, started),
         "identity": f"camera-{device_id}",
         "tracks": media["tracks"],
         "video": media["video"],
@@ -1114,7 +971,6 @@ def media_token(device_id: str, body: MediaTokenIn, db: Session = Depends(get_db
         "publishTo": media["publishTo"],
         "talk": talking,
         "speakerToken": speaker_token,
-        "watchRequest": _request_public(consent.pending(ride.id, "watch")),
         "talkRequest": _request_public(consent.pending(ride.id, "talk")),
         **guardian_media.recording_command(db, ride.id),
     }
@@ -1131,8 +987,8 @@ def cabin_consent(device_id: str, body: ConsentIn, db: Session = Depends(get_db)
     _check_device_key(body.key, device_id, db)
     kind = (body.kind or "").strip().lower()
     decision = (body.decision or "").strip().lower()
-    if kind not in {"watch", "talk"} or decision not in {"accept", "deny"}:
-        raise HTTPException(400, "kind must be watch or talk and decision must be accept or deny")
+    if kind != "talk" or decision not in {"accept", "deny"}:
+        raise HTTPException(400, "kind must be talk and decision must be accept or deny")
     ride = _ride_or_404(db, device_id)
     if decision == "accept":
         row = consent.accept(ride.id, kind)
@@ -1141,15 +997,10 @@ def cabin_consent(device_id: str, body: ConsentIn, db: Session = Depends(get_db)
     if row is None:
         raise HTTPException(409, "nothing is waiting")
     consent.audit(db, ride.id, row["guardianId"], kind, decision, "cabin")
-    if kind == "watch" and decision == "accept":
-        watch.note(ride.id)
-    if kind == "talk" and decision == "accept":
+    if decision == "accept":
         talk.note(ride.id)
-    if decision == "deny":
-        if kind == "watch":
-            watch.clear(ride.id)
-        else:
-            talk.clear(ride.id)
+    else:
+        talk.clear(ride.id)
     db.commit()
     accepted = db.scalars(
         select(AccessAudit).where(AccessAudit.ride_id == ride.id, AccessAudit.action == "accept")
@@ -1203,15 +1054,11 @@ def video_live(device_id: str, body: VideoLiveIn, db: Session = Depends(get_db))
 
 
 @app.get("/v1/rides/{ride_id}/video/live")
-def video_live_state(ride_id: str, db: Session = Depends(get_db)):
+def video_live_state(ride_id: str, request: Request, db: Session = Depends(get_db)):
     import base64
 
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if consent.live(ride_id, "watch") is None or not sharing_on(db, ride_id):
-        raise HTTPException(403, "waiting for the cabin")
-    row = preview.stream(ride_id)
+    ride = _watching(request, db, ride_id)
+    row = preview.stream(ride.id)
     if row is None:
         raise HTTPException(404, "no live stream yet")
     return {
@@ -1226,36 +1073,25 @@ def video_live_state(ride_id: str, db: Session = Depends(get_db)):
     }
 
 
-@app.get("/v1/rides/{ride_id}/frames/live")
-def live_frame(ride_id: str, channel: str = "dms", db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if not sharing_on(db, ride_id):
-        raise HTTPException(403, "sharing is off")
+def _live_frame_row(request: Request, db: Session, ride_id: str, channel: str) -> LiveFrame:
+    _person, ride, _trip = _guardian_on_trip(request, db, ride_id)
     name = clips.channel_name(channel)
     if not name:
         raise HTTPException(400, "channel must be dms or cms")
-    row = db.scalars(select(LiveFrame).where(LiveFrame.ride_id == ride_id, LiveFrame.channel == name)).first()
+    row = db.scalars(select(LiveFrame).where(LiveFrame.ride_id == ride.id, LiveFrame.channel == name)).first()
     if row is None:
         raise HTTPException(404, "no frame yet")
-    return clips.live_public(row)
+    return row
+
+
+@app.get("/v1/rides/{ride_id}/frames/live")
+def live_frame(ride_id: str, request: Request, channel: str = "dms", db: Session = Depends(get_db)):
+    return clips.live_public(_live_frame_row(request, db, ride_id, channel))
 
 
 @app.get("/v1/rides/{ride_id}/frames/live/image")
-def live_frame_image(ride_id: str, channel: str = "dms", db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if not sharing_on(db, ride_id):
-        raise HTTPException(403, "sharing is off")
-    name = clips.channel_name(channel)
-    if not name:
-        raise HTTPException(400, "channel must be dms or cms")
-    row = db.scalars(select(LiveFrame).where(LiveFrame.ride_id == ride_id, LiveFrame.channel == name)).first()
-    if row is None:
-        raise HTTPException(404, "no frame yet")
-    return Response(content=clips.read_live(row), media_type="image/jpeg")
+def live_frame_image(ride_id: str, request: Request, channel: str = "dms", db: Session = Depends(get_db)):
+    return Response(content=clips.read_live(_live_frame_row(request, db, ride_id, channel)), media_type="image/jpeg")
 
 
 @app.post("/v1/devices/{device_id}/clips")
@@ -1316,26 +1152,26 @@ def upload_guardian_recording(device_id: str, rec_id: str, body: RecordingUpload
     return guardian_media.recording_public(row)
 
 
-@app.get("/v1/rides/{ride_id}/clips/{clip_id}")
-def get_clip(ride_id: str, clip_id: str, db: Session = Depends(get_db)):
-    ride = db.get(Ride, ride_id)
-    if ride is None:
-        raise HTTPException(404, "ride not found")
-    if not sharing_on(db, ride_id):
-        raise HTTPException(403, "sharing is off")
+def _clip_for(request: Request, db: Session, clip_id: str) -> MediaClip:
     row = db.get(MediaClip, clip_id)
-    if row is None or row.ride_id != ride_id or clips.clip_expired(row):
+    if row is None or clips.clip_expired(row) or not row.trip_started_at:
+        raise HTTPException(404, "clip not found")
+    _open(request, db, row.ride_id, int(row.trip_started_at))
+    return row
+
+
+@app.get("/v1/rides/{ride_id}/clips/{clip_id}")
+def get_clip(ride_id: str, clip_id: str, request: Request, db: Session = Depends(get_db)):
+    row = _clip_for(request, db, clip_id)
+    ride, _focus = resolve_ride(db, ride_id)
+    if ride is None or row.ride_id != ride.id:
         raise HTTPException(404, "clip not found")
     return clips.clip_public(row)
 
 
 @app.get("/v1/media/{clip_id}/{name}")
-def media_file(clip_id: str, name: str, db: Session = Depends(get_db)):
-    row = db.get(MediaClip, clip_id)
-    if row is None or clips.clip_expired(row):
-        raise HTTPException(404, "clip not found")
-    if not sharing_on(db, row.ride_id):
-        raise HTTPException(403, "sharing is off")
+def media_file(clip_id: str, name: str, request: Request, db: Session = Depends(get_db)):
+    row = _clip_for(request, db, clip_id)
     path = clips.clip_file(row, name)
     if path is None:
         raise HTTPException(404, "file not found")
@@ -1344,59 +1180,61 @@ def media_file(clip_id: str, name: str, db: Session = Depends(get_db)):
 
 
 @app.get("/v1/media/recordings/{rec_id}/clip.mp4")
-def guardian_recording_file(rec_id: str, db: Session = Depends(get_db)):
-    path = guardian_media.recording_file(db, rec_id)
-    if path is None:
-        raise HTTPException(404, "recording not found")
+def guardian_recording_file(rec_id: str, request: Request, db: Session = Depends(get_db)):
     row = db.get(GuardianRecording, rec_id)
-    if row is None or not sharing_on(db, row.ride_id):
-        raise HTTPException(403, "sharing is off")
+    path = guardian_media.recording_file(db, rec_id)
+    if row is None or path is None or row.guardian_id != _me(request, db).id:
+        raise HTTPException(404, "recording not found")
     return Response(content=path.read_bytes(), media_type="video/mp4")
 
 
 @app.get("/v1/media/snapshots/{snap_id}/snap.jpg")
-def guardian_snapshot_file(snap_id: str, db: Session = Depends(get_db)):
+def guardian_snapshot_file(snap_id: str, request: Request, db: Session = Depends(get_db)):
     found = guardian_media.snapshot_file(db, snap_id)
-    if found is None:
+    if found is None or found[0].guardian_id != _me(request, db).id:
         raise HTTPException(404, "snapshot not found")
-    row, path = found
-    if not sharing_on(db, row.ride_id):
-        raise HTTPException(403, "sharing is off")
-    return Response(content=path.read_bytes(), media_type="image/jpeg")
+    return Response(content=found[1].read_bytes(), media_type="image/jpeg")
 
 
 @app.post("/v1/devices/{device_id}/push-token")
 def push_token(device_id: str, body: PushIn, request: Request, db: Session = Depends(get_db)):
+    """``device_id`` here is the signed-in person id."""
     auth.require_self(request, device_id)
-    person = people.get_person(db, device_id)
-    row = db.get(Guardian, device_id)
-    if person is None and row is None:
-        raise HTTPException(404, "store the token against a guardian id for now")
-    if person is None and row is not None:
-        people.mirror_guardian(db, row)
-        person = people.get_person(db, row.id)
-    if person is not None:
-        person.push_token = body.token
-    if row is not None:
-        row.push_token = body.token
+    person = _me(request, db)
+    person.push_token = body.token
     db.commit()
     return {"ok": True}
 
 
+def _socket_room(key: str, token: str) -> tuple[str | None, int]:
+    """(ride id, close code). Only someone on the open trip may listen to the car."""
+    try:
+        person_id = auth.person_id_from_token(token) if token else ""
+    except auth.jwt.PyJWTError:
+        return None, 1008
+    with SessionLocal() as db:
+        person = people.get_person(db, person_id)
+        ride, _focus = resolve_ride(db, key)
+        if person is None or ride is None:
+            return None, 1008
+        trip = access.trip_on_ride(db, person, ride)
+        if trip is None:
+            return None, 1008
+        if trip.status != "active":
+            return None, 4410
+        return ride.id, 0
+
+
 @app.websocket("/v1/rides/{ride_id}/live")
 async def live(ride_id: str, ws: WebSocket):
-    if settings.auth_required:
-        token = ws.query_params.get("token") or auth.bearer_token(ws.headers.get("authorization"))
-        try:
-            if not token or not settings.session_secret:
-                raise auth.jwt.InvalidTokenError("missing token")
-            auth.guardian_id_from_token(token)
-        except auth.jwt.PyJWTError:
-            await ws.close(code=1008)
-            return
-    await hub.join(ride_id, ws)
+    token = ws.query_params.get("token") or auth.bearer_token(ws.headers.get("authorization"))
+    room, code = _socket_room(ride_id, token)
+    if room is None:
+        await ws.close(code=code)
+        return
+    await hub.join(room, ws)
     try:
         while True:
             await ws.receive_text()
     except WebSocketDisconnect:
-        hub.leave(ride_id, ws)
+        hub.leave(room, ws)

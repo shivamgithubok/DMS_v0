@@ -1,4 +1,4 @@
-"""Meera is on this trip. Watchers are paged only after that declare."""
+"""Meera is on this trip. Her guardians see it only after she claims it with the cabin code."""
 
 from __future__ import annotations
 
@@ -8,23 +8,28 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from . import people
-from .models import Person, Ride, Trip, TripOccupant
-from .watchers import set_passenger
+from .models import Person, Trip, TripOccupant
 
 
 def get_trip(db: Session, key: str) -> Trip | None:
+    """A trip by its public id, or the open trip on a ride id. Not by claim code."""
     ident = str(key or "").strip()
     if not ident:
         return None
     trip = db.scalars(select(Trip).where(Trip.public_id == ident)).first()
     if trip is not None:
         return trip
-    trip = db.scalars(select(Trip).where(Trip.claim_code == ident.upper())).first()
-    if trip is not None:
-        return trip
     return db.scalars(
         select(Trip).where(Trip.ride_id == ident, Trip.status == "active").order_by(Trip.started_at.desc())
     ).first()
+
+
+def trip_for_code(db: Session, code: str) -> Trip | None:
+    """Only the short cabin code opens a claim, and only while that trip is running."""
+    value = str(code or "").strip().upper()
+    if not value:
+        return None
+    return db.scalars(select(Trip).where(Trip.claim_code == value, Trip.status == "active")).first()
 
 
 def active_on_device(db: Session, device_id: str) -> Trip | None:
@@ -58,17 +63,23 @@ def list_for_trip(db: Session, trip: Trip) -> list[TripOccupant]:
     ).all()
 
 
-def passengers_on_trip(db: Session, trip: Trip | None) -> list[Person]:
+def passenger_ids(db: Session, trip: Trip | None) -> list[str]:
     if trip is None:
         return []
+    return [row.person_id for row in list_for_trip(db, trip) if (row.role or "passenger") == "passenger"]
+
+
+def passengers_on_trip(db: Session, trip: Trip | None) -> list[Person]:
     out: list[Person] = []
-    for row in list_for_trip(db, trip):
-        if (row.role or "passenger") == "driver":
-            continue
-        person = people.get_person(db, row.person_id)
+    for ident in passenger_ids(db, trip):
+        person = people.get_person(db, ident)
         if person is not None:
             out.append(person)
     return out
+
+
+def passenger_label(db: Session, trip: Trip | None) -> str:
+    return ", ".join(person.name for person in passengers_on_trip(db, trip) if person.name)
 
 
 def add(
@@ -97,9 +108,6 @@ def add(
         db.flush()
     else:
         row.role = kind
-    ride = db.get(Ride, trip.ride_id)
-    if ride is not None and kind != "driver":
-        set_passenger(db, ride, person)
     return row
 
 
@@ -109,9 +117,10 @@ def public_row(db: Session, row: TripOccupant) -> dict:
         "personId": row.person_id,
         "role": row.role or "passenger",
         "name": person.name if person is not None else "",
-        "phone": person.phone if person is not None else "",
     }
 
 
 def occupant_trips(db: Session, person_id: str) -> list[TripOccupant]:
-    return db.scalars(select(TripOccupant).where(TripOccupant.person_id == person_id)).all()
+    return db.scalars(
+        select(TripOccupant).where(TripOccupant.person_id == person_id, TripOccupant.role == "passenger")
+    ).all()

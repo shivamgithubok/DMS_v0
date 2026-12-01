@@ -175,6 +175,7 @@ class CabinRules:
         self._child_latched = False
         self._object_holds: dict[str, _Hold] = {}
         self._object_latched: set[str] = set()
+        self._object_info: dict[str, tuple] = {}
         self._stable: dict[str, str] = {}
         self._pending: dict[str, tuple[str, float]] = {}
 
@@ -203,12 +204,15 @@ class CabinRules:
             hold.update(True, now)
             if hold.ready(now) and key not in self._object_latched:
                 self._object_latched.add(key)
+                self._object_info[key] = (key, f"{obj.label} on {obj.seat.replace('_', ' ')}",
+                                          max(0.4, min(0.95, obj.score)))
                 seat = obj.seat.replace("_", " ")
                 out.append((A.OBJECT_ON_SEAT, key, f"{obj.label} on {seat}", max(0.4, min(0.95, obj.score))))
         for key, hold in self._object_holds.items():
             if key not in live:
                 hold.update(False, now)
                 self._object_latched.discard(key)
+                self._object_info.pop(key, None)
 
         for seat in cabin.seats:
             prev = self._stable.get(seat.name)
@@ -229,6 +233,24 @@ class CabinRules:
                 self._pending.pop(seat.name, None)
         return out
 
+    def levels(self, cabin: CabinState, now: float) -> dict:
+        """Conditions that are true now, one child alert and one object alert per seat."""
+        out = {}
+        if cabin.child_present and self.child.ready(now):
+            names = [s.name.replace("_", " ") for s in cabin.seats if s.occupant == "child"]
+            where = ", ".join(names) or "rear seat"
+            out[(A.CHILD_PRESENT, "")] = ("child_no_adult", f"Child present in {where}, no adult visible", 0.6)
+        by_seat: dict[str, tuple] = {}
+        for key in self._object_latched:
+            info = self._object_info.get(key)
+            if info is None:
+                continue
+            seat = key.split(":", 1)[0]
+            by_seat[seat] = info
+        for seat, (reason, text, conf) in by_seat.items():
+            out[(A.OBJECT_ON_SEAT, seat)] = (reason, text, conf)
+        return out
+
 
 class CabinMonitor(threading.Thread):
     def __init__(self, cfg, camera, shared, bus: A.AlertBus) -> None:
@@ -241,6 +263,7 @@ class CabinMonitor(threading.Thread):
         self.period = float(self.cms.interval_s)
         self._halt = threading.Event()
         self.rules = CabinRules(self.cms.child_hold_s, self.cms.object_hold_s, self.cms.occupancy_hold_s)
+        self._cms_open: set[tuple[str, str]] = set()
         self.faces = self._face_detector()
         self.objects = self._object_detector()
         log.info("cms monitor every %.2fs, seats=%d, faces=%s, objects=%s",
@@ -312,20 +335,43 @@ class CabinMonitor(threading.Thread):
         state.connected = connected
         self.shared.passenger = state
         if connected:
-            for kind, reason, text, conf in self.rules.step(state, time.monotonic()):
-                self._emit(kind, reason, conf, text, image, state)
+            now = time.monotonic()
+            for kind, reason, text, conf in self.rules.step(state, now):
+                if kind == A.OCCUPANCY_CHANGE:
+                    self._once(kind, reason, conf, text, image, state)
+            self._sync(self.rules.levels(state, now), image, state)
+        else:
+            self._sync({}, None, state)
         return state
 
-    def _emit(self, kind: str, reason: str, conf: float, text: str, image, state: CabinState) -> None:
-        path = data_path("snapshots", f"{time.strftime('%Y%m%d_%H%M%S')}_{kind.lower()}.jpg")
-        try:
-            cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 85])
-            snapshot = str(path)
-        except Exception:
-            log.exception("cms snapshot failed")
-            snapshot = None
-        self.bus.emit(A.Alert(
+    def _sync(self, levels: dict, image, state: CabinState) -> None:
+        current = set(levels)
+        for (kind, scope), (reason, text, conf) in levels.items():
+            self._level(kind, reason, True, conf, text, scope, image, state)
+        for kind, scope in list(self._cms_open):
+            if (kind, scope) not in current:
+                self._level(kind, scope, False, 0.0, "", scope, image, state)
+        self._cms_open = current
+
+    def _level(self, kind, reason, active, conf, text, scope, image, state: CabinState) -> None:
+        alert = self._alert(kind, reason, conf, text, image if active else None, state, scope)
+        self.bus.episode(alert, active, quiet_s=A.VISION_QUIET_S, scope=scope)
+
+    def _once(self, kind, reason, conf, text, image, state: CabinState) -> None:
+        """A seat change is one event. The 3 second hold is what rejects flicker."""
+        self.bus.emit(self._alert(kind, reason, conf, text, image, state, ""), cooldown_s=0)
+
+    def _alert(self, kind, reason, conf, text, image, state: CabinState, scope: str) -> A.Alert:
+        snapshot = None
+        if image is not None and self.bus.opening("cms", kind, scope):
+            path = data_path("snapshots", f"{time.strftime('%Y%m%d_%H%M%S')}_{kind.lower()}.jpg")
+            try:
+                cv2.imwrite(str(path), image, [cv2.IMWRITE_JPEG_QUALITY, 85])
+                snapshot = str(path)
+            except Exception:
+                log.exception("cms snapshot failed")
+        return A.Alert(
             type=kind, category=A.VISION, channel="cms", confidence=conf, reason=reason,
             description=text, snapshot_path=snapshot,
-            extra={"seats": seat_rows(state.seats), "objects": object_rows(state.objects)}),
-            cooldown_s=30.0)
+            extra={"seats": seat_rows(state.seats), "objects": object_rows(state.objects)},
+        )

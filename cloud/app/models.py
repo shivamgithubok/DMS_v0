@@ -80,68 +80,53 @@ class Alert(Base):
 
 
 class Person(Base):
-    """A human. Roles (guardian, driver, passenger) attach on a ride or a trip."""
+    """A human. ``role`` is fixed per phone number: passenger or guardian. Drivers have no role."""
 
     __tablename__ = "people"
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True)
     name: Mapped[str] = mapped_column(String(128), default="")
-    phone: Mapped[str] = mapped_column(String(64), default="")
+    phone: Mapped[str] = mapped_column(String(64), default="", index=True)
+    role: Mapped[str] = mapped_column(String(16), default="")
     push_token: Mapped[str] = mapped_column(String(512), default="")
 
 
-class Watcher(Base):
-    """Priya watches Meera. A new cab can page Priya without adding her to that ride."""
+class GuardianLink(Base):
+    """Meera (passenger) named this phone as her guardian. Linked once that number signs in as a guardian."""
 
-    __tablename__ = "watchers"
-    __table_args__ = (UniqueConstraint("watcher_id", "subject_id", name="watcher_subject"),)
+    __tablename__ = "guardian_links"
+    __table_args__ = (UniqueConstraint("passenger_id", "guardian_phone", name="guardian_link_phone"),)
 
     pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     id: Mapped[str] = mapped_column(String(64), unique=True, index=True)
-    watcher_id: Mapped[str] = mapped_column(String(64), index=True)
-    subject_id: Mapped[str] = mapped_column(String(64), index=True)
+    passenger_id: Mapped[str] = mapped_column(String(64), index=True)
+    guardian_phone: Mapped[str] = mapped_column(String(32), index=True)
+    guardian_id: Mapped[str] = mapped_column(String(64), default="", index=True)
+    name: Mapped[str] = mapped_column(String(128), default="")
+    relationship: Mapped[str] = mapped_column(String(64), default="")
     status: Mapped[str] = mapped_column(String(16), default="pending")
     can_notify: Mapped[bool] = mapped_column(Boolean, default=True)
-    can_watch: Mapped[bool] = mapped_column(Boolean, default=False)
-    can_talk: Mapped[bool] = mapped_column(Boolean, default=False)
+    can_watch: Mapped[bool] = mapped_column(Boolean, default=True)
+    can_talk: Mapped[bool] = mapped_column(Boolean, default=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, default=0)
+    linked_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
 
 
-class RideMember(Base):
-    """This person on this ride channel. The phone still lists them as guardians."""
+class LiveViewer(Base):
+    """A guardian who has Watch open on one trip. The next trip does not inherit the row."""
 
-    __tablename__ = "ride_members"
-    __table_args__ = (UniqueConstraint("ride_id", "person_id", name="ride_member_person"),)
+    __tablename__ = "live_viewers"
+    __table_args__ = (UniqueConstraint("ride_id", "started_at", "person_id", name="live_viewer_trip_person"),)
 
     pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     ride_id: Mapped[str] = mapped_column(String(64), index=True)
+    started_at: Mapped[int] = mapped_column(BigInteger, index=True)
     person_id: Mapped[str] = mapped_column(String(64), index=True)
-    role: Mapped[str] = mapped_column(String(32), default="guardian")
-    relationship: Mapped[str] = mapped_column(String(64), default="")
-    sharing: Mapped[bool] = mapped_column(Boolean, default=True)
-    can_notify: Mapped[bool] = mapped_column(Boolean, default=True)
-    can_watch: Mapped[bool] = mapped_column(Boolean, default=False)
-    can_talk: Mapped[bool] = mapped_column(Boolean, default=False)
-    last_notified_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-
-
-class Guardian(Base):
-    __tablename__ = "guardians"
-
-    id: Mapped[str] = mapped_column(String(64), primary_key=True)
-    ride_id: Mapped[str] = mapped_column(String(64), index=True)
-    name: Mapped[str] = mapped_column(String(128))
-    relationship: Mapped[str] = mapped_column(String(64), default="")
-    phone: Mapped[str] = mapped_column(String(64), default="")
-    sharing: Mapped[bool] = mapped_column(Boolean, default=True)
-    can_notify: Mapped[bool] = mapped_column(Boolean, default=True)
-    can_watch: Mapped[bool] = mapped_column(Boolean, default=False)
-    can_talk: Mapped[bool] = mapped_column(Boolean, default=False)
-    last_notified_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
-    push_token: Mapped[str] = mapped_column(String(512), default="")
+    joined_at: Mapped[int] = mapped_column(BigInteger, default=0)
 
 
 class AccessAudit(Base):
-    """Who asked to watch or talk, and who in the cabin accepted or denied."""
+    """Talk asks, and who in the cabin accepted or denied. Watch is not a cabin decision."""
 
     __tablename__ = "access_audit"
 
@@ -281,6 +266,18 @@ class GuardianSnapshot(Base):
     channel: Mapped[str] = mapped_column(String(16), default="dms")
     at: Mapped[int] = mapped_column(BigInteger, default=0)
     path: Mapped[str] = mapped_column(String(512), default="")
+
+
+class HeldEvent(Base):
+    """Trip data kept off the trip until a passenger claims it. SOS is never stored here."""
+
+    __tablename__ = "held_events"
+
+    pk: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    ride_id: Mapped[str] = mapped_column(String(64), index=True)
+    started_at: Mapped[int] = mapped_column(BigInteger, index=True)
+    kind: Mapped[str] = mapped_column(String(16), default="")
+    body: Mapped[str] = mapped_column(Text, default="")
 
 
 class Notice(Base):

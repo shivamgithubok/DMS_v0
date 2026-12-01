@@ -33,6 +33,20 @@ class Hub:
         for ws in dead:
             self.leave(ride_id, ws)
 
+    async def _close(self, ride_id: str) -> None:
+        for ws in list(self._rooms.get(ride_id, ())):
+            self.leave(ride_id, ws)
+            try:
+                await ws.close(code=4001)
+            except Exception:
+                pass
+
+    def close_ride(self, ride_id: str) -> None:
+        """Drop every live socket on this car. Each phone reconnects and is checked against the new trip."""
+        if self.loop is None:
+            return
+        asyncio.run_coroutine_threadsafe(self._close(ride_id), self.loop)
+
     def publish(self, ride_id: str, event: dict) -> None:
         if self.loop is None:
             return

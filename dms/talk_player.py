@@ -146,10 +146,9 @@ class TalkPlayer(threading.Thread):
                 if self.shared is not None:
                     from .state import ConsentState
 
-                    watch = token.get("watchRequest") or {}
                     talk_ask = token.get("talkRequest") or {}
                     self.shared.consent = ConsentState(
-                        watch_request=str(watch.get("name") or ""),
+                        watch_request="",
                         talk_request=str(talk_ask.get("name") or ""),
                         live=bool(token.get("publish")),
                         talking=bool(token.get("talk")),

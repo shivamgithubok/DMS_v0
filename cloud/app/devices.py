@@ -79,7 +79,7 @@ def verify_key(db: Session | None, device_id: str, key: str) -> None:
 
 def _operator_ok(key: str) -> bool:
     expected = (settings.guardian_api_key or settings.media_device_key or "").strip()
-    if settings.require_device_key or settings.auth_required:
+    if settings.require_device_key:
         if not settings.guardian_api_key and not (settings.media_device_key and settings.media_device_key != auth.DEV_MEDIA_KEY):
             raise HTTPException(403, "provision is not configured")
         if settings.guardian_api_key:

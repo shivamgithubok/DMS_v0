@@ -11,12 +11,18 @@ broker keeps that message when the Jetson is off.
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import sqlite3
+import sys
 import threading
 import time
 import uuid
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 from .alerts import ARRIVED, VISION, Alert
 from .cloud_api import get_json
@@ -114,6 +120,21 @@ class HistoryStore:
             )
         log.info("trip kept ride=%s started_at=%s ended_at=%s", self.ride_id, started_at, now_ms)
 
+    def end_active(self, now_ms: int) -> int:
+        """Mark every open trip on this ride ended. Used when the app process exits."""
+        with self._lock:
+            cur = self.db.execute(
+                """UPDATE trips
+                   SET status = 'ended',
+                       ended_at = COALESCE(ended_at, ?)
+                   WHERE ride_id = ? AND status = 'active'""",
+                (now_ms, self.ride_id),
+            )
+            count = int(cur.rowcount or 0)
+        if count:
+            log.info("trip ended ride=%s count=%s at=%s", self.ride_id, count, now_ms)
+        return count
+
     def add_alert(self, started_at: int) -> None:
         with self._lock:
             self.db.execute(
@@ -168,8 +189,10 @@ class HistoryStore:
             trips = [_summary(row) for row in rows]
             focus = focus_started_at
             if focus is None and rows:
-                ended = next((row for row in rows if row["status"] == "ended"), None)
-                focus = int((ended or rows[0])["started_at"])
+                # The open session is what the guardian is watching. An older
+                # ended trip must not become lastTrip while this one is live.
+                active = next((row for row in rows if row["status"] == "active"), None)
+                focus = int((active or rows[0])["started_at"])
             last = None
             if focus is not None:
                 row = self.db.execute(
@@ -317,10 +340,15 @@ class TripHistory(threading.Thread):
             ))
 
     def _publish(self) -> None:
-        self.shared.history = self.store.snapshot(self._started_at if self._halt.is_set() else None)
+        self.shared.history = self.store.snapshot(self._started_at or None)
 
     def run(self) -> None:
-        self._started_at = self.store.open_session(int(time.time() * 1000))
+        preset = os.environ.get("DMS_TRIP_STARTED_AT", "").strip()
+        if preset.isdigit():
+            self._started_at = int(preset)
+            log.info("trip from run.sh ride=%s started_at=%s", self.store.ride_id, self._started_at)
+        else:
+            self._started_at = self.store.open_session(int(time.time() * 1000))
         try:
             while not self._halt.is_set():
                 self._sample()
@@ -332,3 +360,108 @@ class TripHistory(threading.Thread):
                 self.store.close_trip(self._started_at, int(time.time() * 1000))
                 self._publish()
             self.store.close()
+
+
+def _session_store(config_path: str, device_id: str):
+    from .config import ROOT, data_path, load_config
+
+    path = None
+    if config_path and ((ROOT / config_path).exists() or Path(config_path).exists()):
+        path = config_path
+    overrides = {"device_id": device_id} if device_id else None
+    cfg = load_config(path, overrides)
+    section = cfg.history
+    store = HistoryStore(data_path(str(section.db or "history.sqlite3")), str(section.ride_id), cfg.device_id)
+    return store, cfg
+
+
+def _public_id(store: HistoryStore, started_at: int) -> str:
+    row = store.db.execute(
+        "SELECT public_id FROM trips WHERE ride_id = ? AND started_at = ?",
+        (store.ride_id, started_at),
+    ).fetchone()
+    if row is None or not row["public_id"]:
+        return ""
+    return str(row["public_id"])
+
+
+def sync_cloud_trip(cfg, action: str, started_at: int = 0, public_id: str = "") -> dict:
+    """Close or open the cloud trip for this device. The cabin QR follows that row."""
+    webrtc = cfg.webrtc
+    api = str(webrtc.api_url or "").rstrip("/")
+    device_id = str(cfg.device_id or "").strip()
+    if not api or not device_id:
+        raise SystemExit("cloud trip sync needs webrtc.api_url and device_id")
+    query = urlencode({"key": str(webrtc.device_key or "")})
+    url = f"{api}/v1/devices/{device_id}/trip-session?{query}"
+    payload = {"action": action, "startedAt": int(started_at or 0), "tripId": public_id or ""}
+    request = Request(
+        url,
+        data=json.dumps(payload).encode(),
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(request, timeout=8) as resp:
+            body = json.loads(resp.read().decode() or "{}")
+    except HTTPError as exc:
+        raw = exc.read().decode(errors="replace")[:300]
+        detail = raw
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict) and parsed.get("detail"):
+                detail = str(parsed["detail"])
+        except ValueError:
+            pass
+        if exc.code == 404 and detail == "Not Found":
+            raise SystemExit(
+                "cloud trip start failed HTTP 404: the running API does not have "
+                "/v1/devices/{id}/trip-session yet. Update and restart that API from this repo, "
+                "then run ./run.sh again."
+            ) from exc
+        if exc.code == 404 and "not registered" in detail.lower():
+            raise SystemExit(
+                f"cloud trip {action} failed HTTP 404: {detail}. "
+                "Register this board with ./register.sh --api <API> --key <OPERATOR_KEY> --id <DEVICE_ID>, "
+                "then run ./run.sh again."
+            ) from exc
+        raise SystemExit(f"cloud trip {action} failed HTTP {exc.code}: {detail}") from exc
+    except (URLError, TimeoutError, OSError, ValueError) as exc:
+        raise SystemExit(f"cloud trip {action} failed: {exc}") from exc
+    if not isinstance(body, dict):
+        raise SystemExit(f"cloud trip {action} returned an unexpected response")
+    return body
+
+
+def main(argv: list[str] | None = None) -> int:
+    """run.sh session boundary: `start` prints started_at, `end` closes the open trip."""
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="python3 -m dms.history")
+    parser.add_argument("command", choices=("start", "end"))
+    parser.add_argument("--config", default="config/dms.yaml")
+    parser.add_argument("--device-id", default="")
+    args = parser.parse_args(argv)
+    store, cfg = _session_store(args.config, args.device_id.strip())
+    try:
+        now = int(time.time() * 1000)
+        if args.command == "start":
+            started = store.open_session(now)
+            public_id = _public_id(store, started)
+            cloud = sync_cloud_trip(cfg, "start", started, public_id)
+            print(started)
+            print(
+                f"cloud trip started claim={cloud.get('claimCode') or ''} trip={cloud.get('tripId') or public_id}",
+                file=sys.stderr,
+            )
+            return 0
+        store.end_active(now)
+        sync_cloud_trip(cfg, "end")
+        print(f"trip ended ride={store.ride_id}", file=sys.stderr)
+        return 0
+    finally:
+        store.close()
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -108,6 +108,11 @@ CMS_VLM_CATEGORIES = {
     "objects_blocking_driver": (A.OBJECT_ON_SEAT, "vlm_blocking"),
     "weapon_or_smoke": (A.VLM_ALERT, "weapon_or_smoke"),
 }
+# Cabin rules own child and object alerts. The VLM adds only what those rules cannot see.
+_VLM_RAISES = {
+    "passenger_aggressive": (A.PASSENGER_AGGRESSIVE, "passenger_aggressive"),
+    "weapon_or_smoke": (A.VLM_ALERT, "weapon_or_smoke"),
+}
 _HAZARD_LABEL = {
     "passenger_aggressive": "passenger aggressive",
     "child_unattended": "child unattended",
@@ -123,11 +128,8 @@ def verdict_alerts(verdict: VlmVerdict) -> list[tuple[str, str, str]]:
     if not verdict.unsafe:
         return []
     routed = []
-    driver = [name for name in verdict.categories if name in DRIVER_VLM_CATEGORIES]
-    if driver:
-        routed.append((A.VLM_ALERT, ",".join(driver), "dms"))
     for name in verdict.categories:
-        spec = CMS_VLM_CATEGORIES.get(name)
+        spec = _VLM_RAISES.get(name)
         if spec is not None:
             routed.append((spec[0], spec[1], "cms"))
     return routed
@@ -143,10 +145,9 @@ def state_card(driver, cabin, audio) -> str:
     if driver is not None:
         yaw = "unknown" if getattr(driver, "yaw", None) is None else f"{float(driver.yaw):.0f}"
         bits.append(
-            "driver eyes={eye} yaw_deg={yaw} phone={phone} belt={belt} distracted={dist} drowsy={drowsy}".format(
+            "driver eyes={eye} yaw_deg={yaw} belt={belt} distracted={dist} drowsy={drowsy}".format(
                 eye=getattr(driver, "eye_state", None) or "--",
                 yaw=yaw,
-                phone="yes" if getattr(driver, "phone", False) else "no",
                 belt=getattr(driver, "seatbelt", None) or "Unknown",
                 dist="yes" if getattr(driver, "distracted", False) else "no",
                 drowsy="yes" if getattr(driver, "drowsy", False) else "no",
@@ -227,7 +228,60 @@ def _observations_dms(raw) -> dict:
         "viewBlocked": bool(raw.get("viewBlocked", False)),
         "lighting": lighting,
         "cameraBlocked": bool(raw.get("cameraBlocked", False)),
+        "holdingPhone": _opt_bool(raw, "holdingPhone"),
+        "smoking": _opt_bool(raw, "smoking"),
     }
+
+
+def _opt_bool(raw: dict, key: str):
+    if key not in raw:
+        return None
+    return bool(raw.get(key))
+
+
+_HANDSET = re.compile(r"\b(?:phone|handset|mobile|cell ?phone|texting)\b", re.I)
+_NOT_HANDSET = re.compile(r"\b(?:board|clipboard|tablet|paper|mount|folder)\b", re.I)
+_CIGARETTE = re.compile(r"\b(?:cigarette|smoking)\b", re.I)
+
+
+def confirms_phone(observations: dict | None, description: str = "") -> bool:
+    """True when the VLM saw a handset. A board, tablet, paper, or mount does not count."""
+    obs = observations or {}
+    text = description or ""
+    board = bool(_NOT_HANDSET.search(text))
+    handset = bool(_HANDSET.search(text))
+    if board and not handset:
+        return False
+    if obs.get("holdingPhone") is True and not board:
+        return True
+    return handset and not board
+
+
+def confirms_smoking(observations: dict | None, description: str = "") -> bool:
+    obs = observations or {}
+    if obs.get("smoking") is True:
+        return True
+    return bool(_CIGARETTE.search(description or ""))
+
+
+def vlm_confirms(vlm, kind: str, now: float | None = None, max_age_s: float = 12.0) -> bool:
+    """A fresh VLM answer agrees. Off, stale, or still waiting means no."""
+    if vlm is None or not getattr(vlm, "enabled", False):
+        return False
+    if getattr(vlm, "status", "") not in {"ok", "throttled"}:
+        return False
+    last = float(getattr(vlm, "last_ts", 0) or 0)
+    clock = time.time() if now is None else now
+    if last <= 0 or clock - last > max_age_s:
+        return False
+    block = vlm.dms if isinstance(getattr(vlm, "dms", None), dict) else {}
+    observations = block.get("observations") or {}
+    description = getattr(vlm, "dms_description", "") or block.get("description") or ""
+    if kind == "phone":
+        return confirms_phone(observations, description)
+    if kind == "smoke":
+        return confirms_smoking(observations, description)
+    return False
 
 
 def _observations_cms(raw) -> dict:

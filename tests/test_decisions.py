@@ -63,7 +63,10 @@ def _inside(zone, pad: float = 4.0):
 class PhoneDrinkSmoke(unittest.TestCase):
     def test_phone_needs_a_box_in_the_hand_or_at_the_ear(self):
         ear = (140.0, 130.0, 200.0, 220.0)
-        using, conf, box, why = assess_phone(FACE, [(ear, 0.8, COCO_PHONE)], [], 0.1, DET, MODEL)
+        using, _, _, why = assess_phone(FACE, [(ear, 0.8, COCO_PHONE)], [], 0.1, DET, MODEL)
+        self.assertFalse(using)
+        self.assertEqual(why, "not_in_hand")
+        using, conf, box, why = assess_phone(FACE, [(ear, 0.8, COCO_PHONE)], [ear], 0.1, DET, MODEL)
         self.assertTrue(using)
         self.assertEqual(why, "ok")
         self.assertEqual(box, ear)

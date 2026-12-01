@@ -46,18 +46,18 @@ def test_drowsiness_needs_perclos_or_an_agreed_yawn():
 def test_drinking_needs_a_cup_at_the_mouth_and_a_hand():
     cup = (240, 400, 340, 520)
     hand = (230, 390, 360, 540)
-    using, conf = assess_drink(FACE, [(cup, 0.80, COCO_CUP)], [hand], 0.0, DET, MODEL)
+    using, conf, _why = assess_drink(FACE, [(cup, 0.80, COCO_CUP)], [hand], 0.0, DET, MODEL)
     assert using is True and conf == 0.80
-    assert assess_drink(FACE, [(cup, 0.80, COCO_CUP)], [], 0.90, DET, MODEL) == (False, 0.0)
-    assert assess_drink(FACE, [], [], 0.90, DET, MODEL) == (False, 0.0)
+    assert assess_drink(FACE, [(cup, 0.80, COCO_CUP)], [], 0.90, DET, MODEL)[:2] == (False, 0.0)
+    assert assess_drink(FACE, [], [], 0.90, DET, MODEL)[:2] == (False, 0.0)
 
 
 def test_smoking_needs_the_label_and_a_hand_at_the_mouth():
     hand = (240, 300, 360, 500)
-    smoking, conf = assess_smoke(FACE, [hand], "Cigarette", 0.80, MODEL)
+    smoking, conf, _why = assess_smoke(FACE, [hand], "Cigarette", 0.80, MODEL)
     assert smoking is True and conf == 0.80
-    assert assess_smoke(FACE, [], "Cigarette", 0.80, MODEL) == (False, 0.0)
-    assert assess_smoke(FACE, [hand], "None", 0.90, MODEL) == (False, 0.0)
+    assert assess_smoke(FACE, [], "Cigarette", 0.80, MODEL)[:2] == (False, 0.0)
+    assert assess_smoke(FACE, [hand], "None", 0.90, MODEL)[:2] == (False, 0.0)
 
 
 def test_seatbelt_off_waits_for_a_full_window():

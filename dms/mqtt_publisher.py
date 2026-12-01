@@ -178,6 +178,7 @@ class MqttPublisher(threading.Thread):
         self.acked = 0
         self.failed = 0
         self.last_error = ""
+        self._trip_token: tuple | None = None
         proto = str(self.cfg.get("protocol", "auto")).lower()
         self._auto_protocol = proto == "auto"
         self._protocol = mqtt.MQTTv311 if proto in ("3", "3.1.1", "311", "v311") else mqtt.MQTTv5
@@ -264,6 +265,7 @@ class MqttPublisher(threading.Thread):
                 self._drain_analysis()
                 if self._connected.is_set():
                     self._flush()
+                    self._publish_trips_if_changed()
                     if time.monotonic() - last_heartbeat >= float(self.cfg.heartbeat_s):
                         last_heartbeat = time.monotonic()
                         self._send_status("online")
@@ -415,6 +417,21 @@ class MqttPublisher(threading.Thread):
         self.client.publish(self.topic_cms_status, json.dumps(cabin, separators=(",", ":")),
                             qos=int(self.cfg.heartbeat_qos), retain=True)
         self._send_trips()
+
+    def _publish_trips_if_changed(self) -> None:
+        """Push a new or ended trip as soon as history has it, not on the next heartbeat."""
+        body = getattr(self.shared, "history", None)
+        if not isinstance(body, dict) or not body.get("trips"):
+            return
+        token = tuple(
+            (int(item.get("startedAt") or 0), str(item.get("status") or ""))
+            for item in body.get("trips") or []
+            if isinstance(item, dict)
+        )
+        if token == self._trip_token:
+            return
+        self._send_trips()
+        self._trip_token = token
 
     def _send_trips(self) -> None:
         body = getattr(self.shared, "history", None)

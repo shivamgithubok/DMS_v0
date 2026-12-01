@@ -11,14 +11,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from .clips import media_root
-from .models import Guardian, GuardianRecording, GuardianSnapshot, LiveFrame, Ride
-
-
-def _guardian(db: Session, ride_id: str, guardian_id: str) -> Guardian:
-    row = db.get(Guardian, guardian_id)
-    if row is None or row.ride_id != ride_id:
-        raise LookupError("guardian not found")
-    return row
+from .models import GuardianRecording, GuardianSnapshot, LiveFrame, Ride
 
 
 def active_recording(db: Session, ride_id: str) -> GuardianRecording | None:
@@ -31,7 +24,6 @@ def active_recording(db: Session, ride_id: str) -> GuardianRecording | None:
 
 
 def start_recording(db: Session, ride: Ride, guardian_id: str) -> GuardianRecording:
-    _guardian(db, ride.id, guardian_id)
     current = active_recording(db, ride.id)
     if current is not None:
         return current
@@ -101,7 +93,6 @@ def recording_file(db: Session, rec_id: str) -> Path | None:
 
 
 def take_snapshot(db: Session, ride: Ride, guardian_id: str, channel: str) -> GuardianSnapshot:
-    _guardian(db, ride.id, guardian_id)
     live = db.scalars(
         select(LiveFrame).where(LiveFrame.ride_id == ride.id, LiveFrame.channel == channel)
     ).first()

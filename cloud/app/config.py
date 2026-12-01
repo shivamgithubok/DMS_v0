@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 
 
 def _bool(name: str, default: bool = False) -> bool:
@@ -27,18 +28,16 @@ class Settings:
         self.mqtt_tls = _bool("MQTT_TLS")
         self.default_ride_id = os.environ.get("DEFAULT_RIDE_ID", "ride-1842")
         self.default_device_id = os.environ.get("DEFAULT_DEVICE_ID", "orin-nano-01")
-        self.default_passenger = os.environ.get("DEFAULT_PASSENGER", "Meera Shah")
         self.livekit_url = os.environ.get("LIVEKIT_URL", "dummy://local")
         self.livekit_api_key = os.environ.get("LIVEKIT_API_KEY", "devkey")
         self.livekit_api_secret = os.environ.get("LIVEKIT_API_SECRET", "devsecret-change-me-please-32b")
         self.media_device_key = os.environ.get("MEDIA_DEVICE_KEY", "dev-media-key")
-        # Desk default is open so the current phone build and local curl keep working.
-        # Production (render.yaml) turns these on and supplies the two secrets.
-        self.auth_required = _bool("GUARDIAN_AUTH_REQUIRED")
         self.require_device_key = _bool("GUARDIAN_REQUIRE_DEVICE_KEY")
-        self.seed_demo = _bool("SEED_DEMO")
         self.guardian_api_key = os.environ.get("GUARDIAN_API_KEY", "")
-        self.session_secret = os.environ.get("GUARDIAN_SESSION_SECRET", "")
+        # Phone sessions are always required. Without a configured secret, sessions
+        # last only until the process restarts.
+        self.session_secret = os.environ.get("GUARDIAN_SESSION_SECRET", "") or secrets.token_urlsafe(32)
+        self.session_secret_ephemeral = not os.environ.get("GUARDIAN_SESSION_SECRET", "")
         self.session_ttl_s = int(os.environ.get("GUARDIAN_SESSION_TTL_S", "86400"))
         self.cors_origins = [item.strip() for item in os.environ.get("CORS_ORIGINS", "").split(",") if item.strip()]
         self.viewer_ttl_s = int(os.environ.get("LIVEKIT_VIEWER_TTL_S", "900"))

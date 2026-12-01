@@ -33,12 +33,8 @@ services:
         value: ride-1842
       - key: DEFAULT_DEVICE_ID
         value: orin-nano-01
-      - key: GUARDIAN_AUTH_REQUIRED
-        value: "1"
       - key: GUARDIAN_REQUIRE_DEVICE_KEY
         value: "1"
-      - key: SEED_DEMO
-        value: "0"
       - key: GUARDIAN_API_KEY
         sync: false
       - key: GUARDIAN_SESSION_SECRET

@@ -51,7 +51,8 @@ docs/
 assets/
 deploy/vps/
 deploy/emqx/
-
+tests/
+tests/**
 # Editors and OS
 .idea/
 .vscode/

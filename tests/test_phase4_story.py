@@ -34,9 +34,13 @@ def test_two_distress_alerts_each_get_a_clip_and_a_story(tmp_path, monkeypatch):
             "id": "scream-a", "type": "SCREAM", "confidence": 0.9,
             "epoch_ms": 1000, "lat": 12.91, "lon": 77.61,
         })
+        assert alert_row(db, ride, {
+            "id": "scream-repeat", "type": "SCREAM", "confidence": 0.95,
+            "epoch_ms": 4000, "description": "Screaming detected in cabin",
+        }) is None
         second = alert_row(db, ride, {
             "id": "scream-b", "type": "SCREAM", "confidence": 0.8,
-            "epoch_ms": 4000, "lat": 12.92, "lon": 77.62,
+            "epoch_ms": 25000, "lat": 12.92, "lon": 77.62,
         })
         assert first.story and second.story
         assert "scream" in first.story.lower() and "scream" in second.story.lower()

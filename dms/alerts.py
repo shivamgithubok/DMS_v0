@@ -142,12 +142,39 @@ class Alert:
         return body
 
 
-class AlertBus:
-    """Debounces alerts per (type, reason) and fans them out.
+# One episode stays shut until the condition has been clear for this long.
+VISION_QUIET_S = 30.0
+AUDIO_QUIET_S = 20.0
 
-    The MQTT queue is bounded only by the publisher's persistent outbox, so an alert is
-    never dropped here; UI/alarm subscribers get callbacks on the emitting thread and must
-    be quick.
+
+class _Episode:
+    def __init__(self) -> None:
+        self.open = False
+        self.clear_at: float | None = None
+        self.reason: str = ""
+
+
+# A weaker distraction can already be open. A phone or closed eyes still has to get out.
+_REASON_RANK = {
+    "gaze_away": 1,
+    "looking_down": 2,
+    "phone_usage": 3,
+    "eyes_closed": 4,
+}
+
+
+def _outranks(new: str, old: str) -> bool:
+    return _REASON_RANK.get(new, 0) > _REASON_RANK.get(old, 0)
+
+
+class AlertBus:
+    """One alert per episode, then a quiet gap before the same type can alert again.
+
+    ``episode`` latches on channel, type, and an optional scope (a seat). ``emit``
+    stays the one-shot path for SOS, arrival, an unexpected stop, and a seat change.
+    The MQTT queue is bounded only by the publisher's persistent outbox, so an alert
+    is never dropped here; UI/alarm subscribers get callbacks on the emitting thread
+    and must be quick.
     """
 
     def __init__(self, device_id: str, cooldown_s: float = 8.0, history: int = 50) -> None:
@@ -156,6 +183,7 @@ class AlertBus:
         self.mqtt_queue: "queue.Queue[Alert]" = queue.Queue()
         self.analysis_queue: "queue.Queue[tuple[str, dict]]" = queue.Queue()
         self._last: dict[tuple, float] = {}
+        self._episodes: dict[tuple, _Episode] = {}
         self._lock = threading.Lock()
         self._subscribers: list = []
         self.history: list[Alert] = []
@@ -185,11 +213,58 @@ class AlertBus:
             if last is not None and now - last < window:
                 return False
             self._last[key] = now
-            alert.device_id = alert.device_id or self.device_id
-            self.history.append(alert)
-            if len(self.history) > self._history_size:
-                del self.history[0]
-            self.counts[alert.type] = self.counts.get(alert.type, 0) + 1
+            self._remember(alert)
+        self._fanout(alert)
+        return True
+
+    def opening(self, channel: str, kind: str, scope: str = "", reason: str = "") -> bool:
+        """True when ``episode(..., active=True)`` would send, including a more serious reason."""
+        key = (channel or "dms", kind, scope)
+        with self._lock:
+            episode = self._episodes.get(key)
+            if episode is None or not episode.open:
+                return True
+            return bool(reason and _outranks(reason, episode.reason))
+
+    def episode(self, alert: Alert, active: bool, quiet_s: float, scope: str = "") -> bool:
+        """Send on the rising edge. Stay quiet while it remains true, then for ``quiet_s`` after it clears.
+
+        A more serious reason (a phone, then closed eyes) sends once over a weaker open episode.
+        """
+        key = (alert.channel or "dms", alert.type, scope)
+        now = time.monotonic()
+        send = False
+        with self._lock:
+            episode = self._episodes.get(key)
+            if episode is None:
+                episode = _Episode()
+                self._episodes[key] = episode
+            if active:
+                episode.clear_at = None
+                if episode.open and not (alert.reason and _outranks(alert.reason, episode.reason)):
+                    return False
+                episode.open = True
+                episode.reason = alert.reason or episode.reason
+                self._remember(alert)
+                send = True
+            elif episode.open:
+                if episode.clear_at is None:
+                    episode.clear_at = now
+                elif now - episode.clear_at >= quiet_s:
+                    episode.open = False
+                    episode.clear_at = None
+        if send:
+            self._fanout(alert)
+        return send
+
+    def _remember(self, alert: Alert) -> None:
+        alert.device_id = alert.device_id or self.device_id
+        self.history.append(alert)
+        if len(self.history) > self._history_size:
+            del self.history[0]
+        self.counts[alert.type] = self.counts.get(alert.type, 0) + 1
+
+    def _fanout(self, alert: Alert) -> None:
         self.mqtt_queue.put(alert)
         log.warning("ALERT %s %s conf=%.2f %s", alert.type, alert.reason, alert.confidence, alert.description)
         for callback in list(self._subscribers):
@@ -197,7 +272,6 @@ class AlertBus:
                 callback(alert)
             except Exception:  # a broken subscriber must not stop alerting
                 log.exception("alert subscriber failed")
-        return True
 
     def latest(self, channel: str | None = None) -> Alert | None:
         with self._lock:

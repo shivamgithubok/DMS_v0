@@ -207,14 +207,11 @@ class Dashboard(QWidget):
         return rects
 
     def _prompt(self) -> tuple[str, str] | None:
+        """Talk still asks the driver. Watch does not: the guardian's tap starts the cameras."""
         state = getattr(self.shared, "consent", None)
-        if state is None:
+        if state is None or not state.talk_request:
             return None
-        if state.watch_request:
-            return "watch", state.watch_request
-        if state.talk_request:
-            return "talk", state.talk_request
-        return None
+        return "talk", state.talk_request
 
     def _consent_rects(self) -> list[tuple[QRectF, str]]:
         if self._prompt() is None:
@@ -386,16 +383,17 @@ class Dashboard(QWidget):
             self._text(p, r.center().x(), r.center().y() + 12, waiting, C.dim, self.f_row, "center",
                        max_w=r.width() - 32)
             return
-        qr_side = min(r.width() - 48, r.height() - 120)
-        qr_rect = QRectF(r.center().x() - qr_side / 2, r.top() + 52, qr_side, qr_side)
-        img = self._qr_qimage(code, int(qr_side))
-        if img is not None:
-            p.drawImage(qr_rect, img)
-        else:
-            p.fillRect(qr_rect, C.white)
-            self._text(p, qr_rect.center().x(), qr_rect.center().y() + 8, code, C.bg, self.f_alert, "center",
-                       max_w=qr_rect.width() - 16)
         grouped = " ".join(code[i:i + 4] for i in range(0, len(code), 4)) or code
+        qr_side = min(r.width() - 48, r.height() - 120)
+        img = self._qr_qimage(code, int(max(32, qr_side))) if qr_side >= 64 else None
+        if img is None:
+            self._text(p, r.center().x(), r.center().y() - 8, "Cabin code", C.dim, self.f_row, "center",
+                       max_w=r.width() - 24)
+            self._text(p, r.center().x(), r.center().y() + 36, grouped, C.white, self.f_alert, "center",
+                       max_w=r.width() - 16)
+            return
+        qr_rect = QRectF(r.center().x() - qr_side / 2, r.top() + 52, qr_side, qr_side)
+        p.drawImage(qr_rect, img)
         self._text(p, r.center().x(), r.bottom() - 22, grouped, C.white, self.f_callout, "center",
                    max_w=r.width() - 24)
 
@@ -585,20 +583,21 @@ class Dashboard(QWidget):
             self._text(p, tag.left() + 14, tag.top() + 27, line1, C.white, self.f_tag)
             self._text(p, tag.left() + 14, tag.top() + 55, line2, C.white, self.f_tag)
 
-        if ds.phone and ds.phone_box is not None:
+        if ds.phone_box is not None:
             x1, y1, x2, y2 = ds.phone_box
             box = QRectF(m(x1, y1), m(x2, y2)).adjusted(-12, -12, 12, 12)
             p.setPen(QPen(C.red_box, 4))
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.drawRect(box)
+            label = "Phone Detected" if ds.phone else "Phone"
             fm = QFontMetricsF(self.f_tag)
-            tag = QRectF(box.left() - 2, box.top() - 58, fm.horizontalAdvance("Phone Detected") + 76, 56)
+            tag = QRectF(box.left() - 2, box.top() - 58, fm.horizontalAdvance(label) + 76, 56)
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(C.red_tag)
             p.drawRoundedRect(tag, 4, 4)
             p.drawRect(QRectF(tag.left(), tag.bottom() - 6, tag.width(), 8))
             icons.phone(p, QRectF(tag.left() + 14, tag.top() + 12, 28, 34), C.white, 2.6)
-            self._text(p, tag.left() + 54, tag.top() + 37, "Phone Detected", C.white, self.f_tag)
+            self._text(p, tag.left() + 54, tag.top() + 37, label, C.white, self.f_tag)
             if face_rect is not None:
                 p.setPen(QPen(QColor(232, 38, 47, 210), 2))
                 p.drawLine(QPointF(tag.right(), tag.top() + 2), QPointF(face_rect.left(), face_rect.bottom() - face_rect.height() * 0.15))
@@ -736,8 +735,16 @@ class Dashboard(QWidget):
         hand_color = {"On Phone": C.red, "Near Ear": C.red, "Near Face": C.amber, "On Wheel": C.green,
                       "Free": C.white, "Not Visible": C.dim}.get(ds.hand_position, C.dim)
         belt_color = {"On": C.green, "Off": C.red}.get(ds.seatbelt, C.dim)
+        if not face:
+            phone_text, phone_color = "--", C.dim
+        elif ds.phone:
+            phone_text, phone_color = "Detected", C.red
+        elif ds.phone_box is not None:
+            phone_text, phone_color = "In view", C.amber
+        else:
+            phone_text, phone_color = "Not Detected", C.green
         rows = [
-            (icons.phone, "Using Phone", *yn(ds.phone)),
+            (icons.phone, "Using Phone", phone_text, phone_color),
             (icons.hand, "Hand Position", ds.hand_position if face else "--", hand_color if face else C.dim),
             (icons.seatbelt, "Seatbelt", ds.seatbelt, belt_color),
             (icons.cigarette, "Smoking", *yn(ds.smoking)),

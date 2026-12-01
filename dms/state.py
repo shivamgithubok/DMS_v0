@@ -197,6 +197,20 @@ class ConsentState:
 
 
 @dataclass
+class CabinApi:
+    """Just enough for the dashboard process to post Accept or Deny."""
+
+    device_id: str = ""
+    api_url: str = ""
+    device_key: str = ""
+    timeout_s: float = 2.0
+
+    @property
+    def webrtc(self):
+        return self
+
+
+@dataclass
 class GpsState:
     """Current vehicle position. ``fix`` is none, fixed (the configured point), or live."""
 

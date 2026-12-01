@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import time
+import uuid
 from pathlib import Path
 
 from sqlalchemy import create_engine, inspect, select, text
 from sqlalchemy.orm import Session, sessionmaker
 
 from .config import settings
-from .models import Base, Guardian, Ride
+from .models import Base, Ride
 
 
 def _ensure_sqlite_parent(url: str) -> None:
@@ -56,6 +57,7 @@ def init_db() -> None:
     Base.metadata.create_all(engine)
     _ensure_columns()
     widen_epoch_columns()
+    migrate_roles()
     with SessionLocal() as db:
         seed(db)
         db.commit()
@@ -79,6 +81,11 @@ def _ensure_columns() -> None:
                 conn.execute(text("ALTER TABLE rides ADD COLUMN ended_at INTEGER"))
             if "passenger_id" not in cols:
                 conn.execute(text("ALTER TABLE rides ADD COLUMN passenger_id VARCHAR(64) DEFAULT ''"))
+        if "people" in tables:
+            cols = {c["name"] for c in inspector.get_columns("people")}
+            if "role" not in cols:
+                conn.execute(text("ALTER TABLE people ADD COLUMN role VARCHAR(16) DEFAULT ''"))
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_people_phone ON people (phone)"))
         if "alerts" in tables:
             cols = {c["name"] for c in inspector.get_columns("alerts")}
             if "channel" not in cols:
@@ -147,6 +154,7 @@ def widen_epoch_columns() -> None:
 
 
 def seed(db: Session) -> None:
+    """Only the bench car. People come from real sign-ups."""
     ride_id = settings.default_ride_id
     ride = db.get(Ride, ride_id)
     if ride is None:
@@ -154,7 +162,6 @@ def seed(db: Session) -> None:
             Ride(
                 id=ride_id,
                 device_id=settings.default_device_id,
-                passenger=settings.default_passenger if settings.seed_demo else "",
                 share_link=f"vms://trip/{ride_id}",
                 status="active",
                 started_at=int(time.time() * 1000),
@@ -164,65 +171,87 @@ def seed(db: Session) -> None:
     from .devices import ensure_seed_device
 
     ensure_seed_device(db)
-    if not settings.seed_demo:
-        return
-    existing = db.scalars(select(Guardian).where(Guardian.ride_id == ride_id)).all()
-    if existing:
-        from .people import backfill_all
-
-        backfill_all(db)
-        _seed_watchers(db)
-        return
-    db.add_all(
-        [
-            Guardian(
-                id="g-priya",
-                ride_id=ride_id,
-                name="Priya Shah",
-                relationship="Mother",
-                phone="+91 98450 11008",
-                sharing=True,
-                can_notify=True,
-            ),
-            Guardian(
-                id="g-kabir",
-                ride_id=ride_id,
-                name="Kabir Shah",
-                relationship="Brother",
-                phone="+91 98450 11042",
-                sharing=True,
-                can_notify=True,
-            ),
-            Guardian(
-                id="g-desk",
-                ride_id=ride_id,
-                name="North Desk",
-                relationship="Fleet desk",
-                phone="+91 80 4120 0188",
-                sharing=False,
-                can_notify=False,
-            ),
-        ]
-    )
-    from .people import backfill_all
-
-    backfill_all(db)
-    _seed_watchers(db)
 
 
-def _seed_watchers(db: Session) -> None:
-    """Priya and Kabir watch Meera so a later cab can page the same app."""
-    from .people import ensure_person, get_person
-    from .watchers import ensure_link, set_passenger
+DEMO_PEOPLE = ("g-priya", "g-kabir", "g-desk", "p-meera")
 
-    ride = db.get(Ride, settings.default_ride_id)
-    meera = ensure_person(db, "p-meera", settings.default_passenger or "Meera Shah", "")
-    if ride is not None:
-        set_passenger(db, ride, meera)
-    for gid in ("g-priya", "g-kabir"):
-        if get_person(db, gid) is None:
+
+def migrate_roles() -> None:
+    """One-way and idempotent: drop demo people, normalize phones, turn old watch links into guardian links."""
+    inspector = inspect(engine)
+    tables = set(inspector.get_table_names())
+    ids = {f"id{i}": ident for i, ident in enumerate(DEMO_PEOPLE)}
+    marks = ", ".join(f":{key}" for key in ids)
+    with engine.begin() as conn:
+        conn.execute(text(f"DELETE FROM people WHERE id IN ({marks})"), ids)
+        conn.execute(text(f"DELETE FROM trip_occupants WHERE person_id IN ({marks})"), ids)
+        conn.execute(text(f"DELETE FROM guardian_links WHERE passenger_id IN ({marks}) OR guardian_id IN ({marks})"), ids)
+        if "guardians" in tables:
+            conn.execute(text(f"DELETE FROM guardians WHERE id IN ({marks})"), ids)
+        if "ride_members" in tables:
+            conn.execute(text(f"DELETE FROM ride_members WHERE person_id IN ({marks})"), ids)
+        if "watchers" in tables:
+            conn.execute(text(f"DELETE FROM watchers WHERE watcher_id IN ({marks}) OR subject_id IN ({marks})"), ids)
+        conn.execute(text("UPDATE rides SET passenger = '', passenger_id = ''"))
+    with SessionLocal() as db:
+        _normalize_phones(db)
+        if "watchers" in tables:
+            _convert_watchers(db)
+        db.commit()
+
+
+def _normalize_phones(db: Session) -> None:
+    from fastapi import HTTPException
+
+    from .models import Person
+    from .people import normalize_phone
+
+    for person in db.scalars(select(Person).where(Person.phone != "")).all():
+        try:
+            phone = normalize_phone(person.phone)
+        except HTTPException:
             continue
-        ensure_link(db, gid, meera.id, status="accepted", can_notify=True)
+        if phone != person.phone:
+            person.phone = phone
+
+
+def _convert_watchers(db: Session) -> None:
+    """Accepted "Priya watches Meera" rows become linked guardian links. Roles follow the link."""
+    from .models import GuardianLink, Person
+
+    rows = db.execute(text("SELECT watcher_id, subject_id, status, can_notify FROM watchers")).all()
+    for watcher_id, subject_id, status, can_notify in rows:
+        guardian = db.get(Person, watcher_id)
+        passenger = db.get(Person, subject_id)
+        if guardian is None or passenger is None or not guardian.phone:
+            continue
+        if guardian.role not in ("", "guardian") or passenger.role not in ("", "passenger"):
+            continue
+        guardian.role = "guardian"
+        passenger.role = "passenger"
+        found = db.scalars(
+            select(GuardianLink).where(
+                GuardianLink.passenger_id == passenger.id, GuardianLink.guardian_phone == guardian.phone
+            )
+        ).first()
+        if found is not None:
+            continue
+        now = int(time.time() * 1000)
+        linked = status == "accepted"
+        db.add(
+            GuardianLink(
+                id=f"link-{uuid.uuid4().hex[:10]}",
+                passenger_id=passenger.id,
+                guardian_phone=guardian.phone,
+                guardian_id=guardian.id if linked else "",
+                name=guardian.name or "",
+                status="linked" if linked else "pending",
+                can_notify=bool(can_notify),
+                created_at=now,
+                linked_at=now if linked else None,
+            )
+        )
+    db.execute(text("DELETE FROM watchers"))
 
 
 def get_db():

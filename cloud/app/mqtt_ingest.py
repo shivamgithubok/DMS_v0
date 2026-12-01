@@ -10,7 +10,7 @@ from .config import settings
 from .db import SessionLocal
 from .hub import hub
 from . import push
-from .store import alert_public, alert_row, apply_analysis, apply_status, apply_trips, ride_for_device, ride_public
+from .store import accept_vehicle_alert, alert_public, apply_analysis, apply_status, apply_trips, ride_for_device, ride_public
 
 log = logging.getLogger("vms.mqtt")
 
@@ -92,6 +92,8 @@ class Ingest:
                         log.warning("dropped analysis from unregistered device on %s", topic)
                         return
                     db.commit()
+                    if side is None:
+                        return
                     hub.publish(ride.id, {"type": "analysis", "channel": channel, "analysis": side})
                     return
                 if "/alert" in topic:
@@ -100,16 +102,26 @@ class Ingest:
                     if ride is None:
                         log.warning("dropped alert from unregistered device %s", device_id or topic)
                         return
-                    row = alert_row(db, ride, body, origin="vehicle")
+                    row, held = accept_vehicle_alert(db, ride, body)
+                    if held:
+                        db.commit()
+                        return
                     if row is not None:
                         push.notify(db, ride.id, row)
                     db.commit()
                     if row is None:
                         return
-                    event = {"type": "alert", "alert": alert_public(row), "ride": ride_public(ride)}
+                    event = {
+                        "type": "alert",
+                        "alert": alert_public(row),
+                        "ride": ride_public(ride, db, row.trip_started_at),
+                    }
                     hub.publish(ride.id, event)
                     if row.kind == "sos":
-                        hub.publish(ride.id, {"type": "sos", "alert": alert_public(row), "ride": ride_public(ride)})
+                        hub.publish(
+                            ride.id,
+                            {"type": "sos", "alert": alert_public(row), "ride": ride_public(ride, db, row.trip_started_at)},
+                        )
         except Exception:
             log.exception("ingest failed for %s", topic)
 

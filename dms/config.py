@@ -77,7 +77,7 @@ DEFAULTS: dict[str, Any] = {
         "adult_face_ratio": 0.18,  # face height / frame height at or above this is an adult
         "child_hold_s": 3.0,
         "object_hold_s": 2.0,
-        "occupancy_hold_s": 1.0,
+        "occupancy_hold_s": 3.0,
         "topic_prefix": "cms",
         # Normalized polygons (0-1 of the cabin frame). Rear band is the far half of a
         # camera looking back from the front of the cabin; front passenger is the near band.
@@ -108,14 +108,17 @@ DEFAULTS: dict[str, Any] = {
             "not contradict them. Reply with one JSON object and no other text: "
             '{"dms":{"scene":"short","description":"","hazards":[],"confidence":0.0,'
             '"observations":{"handsOnWheel":true,"gaze":"forward","viewBlocked":false,'
-            '"lighting":"ok","cameraBlocked":false}},'
+            '"lighting":"ok","cameraBlocked":false,"holdingPhone":false,"smoking":false}},'
             '"cms":{"scene":"short","description":"","hazards":[],"confidence":0.0,'
             '"observations":{"occupants":{"adults":0,"children":0},"childUnattended":false,'
             '"aggression":"calm","viewBlocked":false,"weaponOrSmoke":false}}}. '
             "Keep scene as the short label. description is one new sentence of what that person "
             "is doing in this image: hands, gaze, phone, posture, or that the seat is empty. "
             "Never leave description empty and never copy the word short into description. "
-            "dms.hazards must stay empty. cms.hazards may contain only passenger_aggressive, "
+            "dms.hazards must stay empty. Set dms.observations.holdingPhone true only when the "
+            "driver holds a mobile phone in the hand or at the ear. A board, paper, tablet, or "
+            "mount is false. Set dms.observations.smoking true only when a cigarette is at the "
+            "mouth. cms.hazards may contain only passenger_aggressive, "
             "child_unattended, objects_blocking_driver. aggression is calm, argument, or panic. "
             "Leave cms.hazards empty when the cabin adds nothing unsafe. confidence is 0 to 1."
         ),

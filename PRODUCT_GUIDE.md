@@ -47,10 +47,10 @@ Each term below is a **product definition**. Prefer these over inventing new lab
 | **Coach view** | Default cabin screen: a large coaching line (for example “Eyes on the road”) plus the trip QR. |
 | **Alert** | A time-stamped safety event (distraction, scream, SOS, and so on) stored and forwarded to entitled phones. |
 | **SOS** | An emergency raised from the **phone** (or similar client), attached to a trip/ride, treated as highest severity. |
-| **Consent (watch / talk)** | Cabin must **accept or deny** a guardian’s request to watch live video or speak into the cabin. Detection keeps running either way. |
+| **Consent (talk)** | Cabin must **accept or deny** a guardian’s request to speak into the cabin. Live video does not ask. Detection keeps running either way. |
 | **VLM (vision-language model)** | A slower scene-understanding model that **describes** driver or cabin context in language. It does not replace the fast detector. Driver-looking VLM text is not used as a passenger-facing “you are unsafe” page by itself. |
 | **Outbox** | On-device queue so alerts are **not lost** if the network drops; they upload in order when the link returns. |
-| **Live still / live video** | Latest camera picture or a short live stream for a guardian **after** entitlement and, for video, cabin consent. Not a full-trip recording stored forever. |
+| **Live still / live video** | Latest camera picture or a short live stream for a guardian **on a trip she is allowed to see**. Not a full-trip recording stored forever. |
 | **Alert clip** | A short video around an alert, kept as evidence with the alert. |
 | **Sharing** | A guardian setting: if sharing is off, others cannot use that person’s watch/talk/push capabilities as if they were that person. |
 
@@ -218,7 +218,7 @@ Use this as the **client story**. Each step has a definition.
 | **Alert list and ack** | History of events; guardian can acknowledge. |
 | **Alert clip** | Short video evidence tied to an alert. |
 | **Live stills** | Latest driver or cabin JPEG. |
-| **Live video** | Stream after cabin **watch** consent. |
+| **Live video** | Stream for this trip when a guardian taps Watch and live video is allowed. |
 | **Talk** | Guardian voice into the cabin after **talk** consent. |
 | **Record / snapshot** | Guardian-triggered capture on the vehicle, subject to the same access rules. |
 | **SOS** | Rider or guardian emergency flag on the trip. |
@@ -342,7 +342,7 @@ Times and thresholds are **defaults**; fleets can retune. Severity in the app ma
 | Principle | Definition |
 |---|---|
 | **Least data off-box** | Fast inference stays on the Jetson; the cloud stores events, metadata, stills, and short clips — not an endless full-trip movie. |
-| **Entitlement** | Cameras always run for **in-cabin safety**; **remote viewing and talking** require trip rights and cabin consent. |
+| **Entitlement** | Cameras always run for **in-cabin safety**. Remote viewing requires trip rights and the passenger's live-video switch. Talking still needs cabin Accept. |
 | **No shared vehicle password on the phone** | Families never receive the device media key. |
 | **Trip-scoped sharing** | A parent sees Meera’s **claimed** cab trip, not every camera in the fleet. |
 | **Driver roster ≠ passenger login** | Enrolling “Asha as driver 4827” does not create Meera’s phone account. |
@@ -445,13 +445,11 @@ MSG91_AUTHKEY=<paste Authkey>
 MSG91_TEMPLATE_ID=<paste OTP template id>
 MSG91_COUNTRY=91
 MSG91_OTP_EXPIRY_MIN=5
-GUARDIAN_AUTH_REQUIRED=1
-SEED_DEMO=0
 ```
 
 Restart the API. Then `POST /v1/session/otp` with a real Indian number. The JSON must **not** contain `code`. The handset should receive the SMS. Sign in with `POST /v1/session` `{ "phone", "code" }`.
 
-Local desk without MSG91: `SEED_DEMO=1` or leave `GUARDIAN_AUTH_REQUIRED` off — the API still **echoes** `code` in JSON for testers.
+Local desk without MSG91: the API **echoes** `code` in JSON for testers. Phone sign-in itself is always required.
 
 ### 13.6 What each secret is (definitions)
 
@@ -466,7 +464,7 @@ Local desk without MSG91: `SEED_DEMO=1` or leave `GUARDIAN_AUTH_REQUIRED` off �
 
 | Symptom | Likely cause |
 |---|---|
-| `503 SMS is not configured` | Authkey or template id missing, and production auth is on |
+| `503 SMS is not configured` | Authkey or template id missing |
 | `502 SMS send failed` | Bad Authkey, IP whitelist, empty wallet, or DLT/template mismatch |
 | SMS never arrives | DLT not approved, `##OTP##` missing, or number not `91` + 10 digits |
-| JSON still has `code` | `SEED_DEMO=1` or auth left off (desk mode) |
+| JSON still has `code` | MSG91 Authkey or template id not set (desk mode) |
